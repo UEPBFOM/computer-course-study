@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+"""Prepare and analyze a multi-video computer-course lecture as one study package."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Iterable
+
+
+SCHEMA_VERSION = 1
+PIPELINE_VERSION = "2026-09-02.1"
+CHUNK_PROMPT_VERSION = "teaching-sequence-v1"
+SYNTHESIS_PROMPT_VERSION = "lecture-replacement-v1"
+SEGMENT_LABEL_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3})?$")
+TITLE_SEGMENT_RE = re.compile(r"\bLecture\s+(\d{1,3}\.\d{1,3})\b", re.I)
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
+
+
+def log(message: str) -> None:
+    print(f"[course-pipeline] {message}", file=sys.stderr, flush=True)
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def load_sibling(name: str) -> ModuleType:
+    path = Path(__file__).with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"course_study_{name}", path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Unable to load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+INGEST = load_sibling("ingest_video")
+TRANSLATE = load_sibling("translate_transcript")
+
+
+@dataclasses.dataclass(frozen=True)
+class SegmentSpec:
+    label: str
+    source: str
+    package: Path | None = None
+
+
+def normalize_segment_label(value: str) -> str:
+    label = value.strip().lower().removeprefix("lecture").removeprefix("lec").strip(" -_")
+    if not SEGMENT_LABEL_RE.fullmatch(label):
+        raise ValueError(f"Invalid segment label: {value!r}; expected a value such as 02.1")
+    major, *minor = label.split(".")
+    normalized = f"{int(major):02d}"
+    return f"{normalized}.{int(minor[0])}" if minor else normalized
+
+
+def parse_assignment(value: str) -> tuple[str, str]:
+    if "=" not in value:
+        raise ValueError(f"Expected LABEL=VALUE, got {value!r}")
+    label, target = value.split("=", 1)
+    target = target.strip()
+    if not target:
+        raise ValueError(f"Missing value in {value!r}")
+    return normalize_segment_label(label), target
+
+
+def parse_segment_specs(values: Iterable[str]) -> list[SegmentSpec]:
+    specs: list[SegmentSpec] = []
+    seen: set[str] = set()
+    for raw in values:
+        label, source = parse_assignment(raw)
+        if label in seen:
+            raise ValueError(f"Duplicate segment label: {label}")
+        seen.add(label)
+        specs.append(SegmentSpec(label=label, source=source))
+    return sorted(specs, key=lambda item: tuple(int(part) for part in item.label.split(".")))
+
+
+def parse_package_specs(values: Iterable[str]) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for raw in values:
+        label, package = parse_assignment(raw)
+        if label in result:
+            raise ValueError(f"Duplicate package label: {label}")
+        result[label] = Path(package).expanduser().resolve()
+    return result
+
+
+def segment_label_from_title(title: str) -> str | None:
+    match = TITLE_SEGMENT_RE.search(title)
+    return normalize_segment_label(match.group(1)) if match else None
+
+
+def discover_playlist_segments(
+    playlist_url: str,
+    lecture: str,
+    proxy: str | None = None,
+    cookies_from_browser: str | None = None,
+) -> list[SegmentSpec]:
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("yt-dlp is missing; run scripts/setup.ps1") from exc
+    major = normalize_segment_label(lecture).split(".", 1)[0]
+    options: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+    }
+    if proxy:
+        options["proxy"] = proxy
+    if cookies_from_browser:
+        options["cookiesfrombrowser"] = (cookies_from_browser, None, None, None)
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(playlist_url, download=False)
+    entries = info.get("entries", []) if isinstance(info, dict) else []
+    discovered: list[SegmentSpec] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        label = segment_label_from_title(str(entry.get("title") or ""))
+        if not label or label.split(".", 1)[0] != major:
+            continue
+        source = entry.get("webpage_url") or entry.get("url")
+        video_id = entry.get("id")
+        if source and not str(source).startswith(("http://", "https://")) and video_id:
+            source = f"https://www.youtube.com/watch?v={video_id}"
+        if source:
+            discovered.append(SegmentSpec(label=label, source=str(source)))
+    unique = {item.label: item for item in discovered}
+    return sorted(unique.values(), key=lambda item: tuple(int(part) for part in item.label.split(".")))
+
+
+def allocate_frame_counts(durations: list[float], total_frames: int) -> list[int]:
+    if total_frames < 0:
+        raise ValueError("total_frames must be non-negative")
+    if not durations:
+        return []
+    positive = [max(0.0, float(item)) for item in durations]
+    if total_frames == 0 or sum(positive) == 0:
+        return [0] * len(durations)
+    minimum = 1 if total_frames >= len(durations) else 0
+    allocated = [minimum] * len(durations)
+    remaining = total_frames - sum(allocated)
+    if remaining < 0:
+        allocated = [0] * len(durations)
+        remaining = total_frames
+    weights = [value / sum(positive) for value in positive]
+    raw = [weight * remaining for weight in weights]
+    floors = [int(value) for value in raw]
+    allocated = [base + extra for base, extra in zip(allocated, floors)]
+    left = total_frames - sum(allocated)
+    order = sorted(range(len(raw)), key=lambda index: raw[index] - floors[index], reverse=True)
+    for index in order[:left]:
+        allocated[index] += 1
+    return allocated
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return value
+
+
+def sha256_json(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def source_identity(value: str) -> str:
+    normalized = value.strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(normalized)
+    except ValueError:
+        return normalized
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host == "youtu.be":
+        return f"youtube:{parsed.path.strip('/')}"
+    if host in {"youtube.com", "m.youtube.com"}:
+        video_id = urllib.parse.parse_qs(parsed.query).get("v", [""])[0]
+        if video_id:
+            return f"youtube:{video_id}"
+    return normalized
+
+
+def valid_package(path: Path) -> bool:
+    if not (path / "manifest.json").exists() or not (path / "transcript.json").exists():
+        return False
+    try:
+        manifest = read_json(path / "manifest.json")
+        transcript = read_json(path / "transcript.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    return bool(manifest.get("video") and transcript.get("segments"))
+
+
+def find_cached_package(output_root: Path, source: str) -> Path | None:
+    wanted = source_identity(source)
+    if not output_root.exists():
+        return None
+    matches: list[Path] = []
+    for manifest_path in output_root.glob("*/manifest.json"):
+        package = manifest_path.parent
+        if not valid_package(package):
+            continue
+        manifest = read_json(manifest_path)
+        candidates = {
+            source_identity(str(manifest.get("video", {}).get("url") or "")),
+            source_identity(str(manifest.get("artifacts", {}).get("source") or "")),
+        }
+        if wanted in candidates:
+            matches.append(package)
+    return max(matches, key=lambda path: (path / "manifest.json").stat().st_mtime) if matches else None
+
+
+def make_ingest_args(args: argparse.Namespace, source: str, frames: int) -> argparse.Namespace:
+    return argparse.Namespace(
+        input=source,
+        output_dir=str(args.output_root),
+        language=args.language,
+        whisper_model=args.whisper_model,
+        force_whisper=args.force_whisper,
+        frames=frames,
+        no_frames=frames == 0,
+        scene_threshold=args.scene_threshold,
+        cookies_from_browser=args.cookies_from_browser,
+        proxy=args.proxy,
+        socket_timeout=args.socket_timeout,
+        retries=args.retries,
+        keep_media=False,
+        refresh=args.refresh,
+    )
+
+
+def metadata_duration(args: argparse.Namespace, spec: SegmentSpec) -> float:
+    supplied = Path(spec.source).expanduser()
+    if supplied.exists() and supplied.is_file():
+        return float(INGEST.local_info(supplied).get("duration") or 0.0)
+    info = INGEST.extract_remote_info(spec.source, make_ingest_args(args, spec.source, 0))
+    return float(info.get("duration") or 0.0)
+
+
+def resolve_packages(args: argparse.Namespace, specs: list[SegmentSpec]) -> list[tuple[SegmentSpec, Path, dict[str, Any]]]:
+    explicit = parse_package_specs(args.segment_package)
+    resolved: dict[str, Path] = {}
+    durations: dict[str, float] = {}
+    unresolved: list[SegmentSpec] = []
+    for spec in specs:
+        package = spec.package or explicit.get(spec.label) or find_cached_package(args.output_root, spec.source)
+        if package:
+            if not valid_package(package):
+                raise RuntimeError(f"Invalid acquisition package for {spec.label}: {package}")
+            resolved[spec.label] = package
+            durations[spec.label] = float(read_json(package / "manifest.json")["video"].get("duration_seconds") or 0)
+        else:
+            unresolved.append(spec)
+    if args.offline and unresolved:
+        labels = ", ".join(item.label for item in unresolved)
+        raise RuntimeError(f"Offline mode has no cached package for: {labels}")
+    if unresolved:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(unresolved))) as pool:
+            future_map = {pool.submit(metadata_duration, args, item): item for item in unresolved}
+            for future in concurrent.futures.as_completed(future_map):
+                item = future_map[future]
+                durations[item.label] = future.result()
+    frame_counts = allocate_frame_counts([durations[item.label] for item in specs], args.total_frames)
+    to_acquire = [(item, frames) for item, frames in zip(specs, frame_counts) if item.label not in resolved]
+    if to_acquire:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(to_acquire))) as pool:
+            future_map = {
+                pool.submit(INGEST.acquire, make_ingest_args(args, item.source, frames)): item
+                for item, frames in to_acquire
+            }
+            for future in concurrent.futures.as_completed(future_map):
+                item = future_map[future]
+                manifest = future.result()
+                resolved[item.label] = Path(manifest["artifacts"]["directory"]).resolve()
+    return [(item, resolved[item.label], read_json(resolved[item.label] / "manifest.json")) for item in specs]
+
+
+def segment_prefix(lecture: str, label: str) -> str:
+    lecture_id = lecture.lower() if lecture.lower().startswith("lec") else f"lec{normalize_segment_label(lecture)}"
+    minor = label.split(".", 1)[1] if "." in label else "1"
+    return f"{lecture_id}-{minor}"
+
+
+def copy_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() and source.stat().st_size == destination.stat().st_size:
+        if hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(destination.read_bytes()).digest():
+            return
+    shutil.copy2(source, destination)
+
+
+def translation_missing_count(cues: list[dict[str, Any]], cache_path: Path, provider: str, model: str) -> int:
+    cache = read_json(cache_path) if cache_path.exists() else {}
+    return sum(TRANSLATE.cache_key(cue["text"], provider, model) not in cache for cue in cues)
+
+
+def translate_packages(
+    args: argparse.Namespace,
+    resolved: list[tuple[SegmentSpec, Path, dict[str, Any]]],
+    combined_dir: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    plans: list[tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str]] = []
+    model_key = "en-zh" if args.translation_provider == "argos" else args.translation_model
+    total_missing = 0
+    for spec, package, manifest in resolved:
+        transcript = read_json(package / "transcript.json")
+        cues = TRANSLATE.merge_segments(transcript["segments"], args.target_seconds, args.max_seconds)
+        prefix = segment_prefix(args.lecture, spec.label)
+        subtitles = package / "subtitles"
+        cache_path = subtitles / f"{prefix}-translation-cache.json"
+        total_missing += translation_missing_count(cues, cache_path, args.translation_provider, model_key)
+        plans.append((spec, package, manifest, cues, cache_path, prefix))
+    translator = None
+    api_key = None
+    translation_base_url = args.translation_base_url or args.base_url
+    translation_key_env = args.translation_api_key_env or args.api_key_env
+    if total_missing:
+        if args.translation_provider == "argos":
+            translator = TRANSLATE.find_argos_translation(args.install_argos_model)
+        else:
+            if not translation_base_url:
+                raise RuntimeError("--base-url is required for OpenAI-compatible translation")
+            api_key = os.environ.get(translation_key_env)
+            if not api_key:
+                raise RuntimeError(f"Environment variable {translation_key_env} is empty")
+    by_segment: dict[str, list[dict[str, Any]]] = {}
+    combined_subtitles = combined_dir / "subtitles"
+    combined_subtitles.mkdir(parents=True, exist_ok=True)
+
+    def translate_plan(
+        plan: tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str]
+    ) -> tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], str, int]:
+        spec, package, manifest, cues, cache_path, prefix = plan
+        package_subtitles = package / "subtitles"
+        package_subtitles.mkdir(parents=True, exist_ok=True)
+        cues, translated_count = TRANSLATE.translate_cues(
+            cues,
+            cache_path,
+            args.translation_provider,
+            model_key,
+            translator,
+            translation_base_url,
+            api_key,
+        )
+        return spec, package, manifest, cues, prefix, translated_count
+
+    if args.translation_provider == "openai-compatible" and len(plans) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(plans))) as pool:
+            translated_plans = list(pool.map(translate_plan, plans))
+    else:
+        translated_plans = [translate_plan(plan) for plan in plans]
+
+    for spec, package, manifest, cues, prefix, translated_count in translated_plans:
+        package_subtitles = package / "subtitles"
+        TRANSLATE.write_srt(package_subtitles / f"{prefix}-en.srt", cues, "en")
+        TRANSLATE.write_srt(package_subtitles / f"{prefix}-zh.srt", cues, "zh")
+        TRANSLATE.write_srt(package_subtitles / f"{prefix}-bilingual.srt", cues, "bilingual")
+        TRANSLATE.write_markdown(
+            package_subtitles / f"{prefix}-bilingual.md",
+            cues,
+            f"{args.course} {spec.label} bilingual transcript",
+            manifest.get("video", {}).get("url"),
+        )
+        (package_subtitles / f"{prefix}-bilingual.json").write_text(
+            json.dumps({"schema_version": 1, "segment": spec.label, "cues": cues}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        for suffix in ("en.srt", "zh.srt", "bilingual.srt", "bilingual.md", "bilingual.json"):
+            copy_file(package_subtitles / f"{prefix}-{suffix}", combined_subtitles / f"{prefix}-{suffix}")
+        log(f"{spec.label}: {len(cues)} bilingual cues, {translated_count} newly translated")
+        by_segment[spec.label] = cues
+    return by_segment
+
+
+def build_combined_events(
+    resolved: list[tuple[SegmentSpec, Path, dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    global_offset = 0.0
+    for segment_index, (spec, package, manifest) in enumerate(resolved):
+        transcript = read_json(package / "transcript.json")
+        duration = float(manifest["video"].get("duration_seconds") or 0.0)
+        source_url = manifest["video"].get("url") or spec.source
+        for cue_index, cue in enumerate(transcript["segments"]):
+            start = float(cue["start"])
+            end = float(cue.get("end", start))
+            events.append(
+                {
+                    "event_index": len(events),
+                    "segment": spec.label,
+                    "segment_index": segment_index,
+                    "cue_index": cue_index,
+                    "local_start": start,
+                    "local_end": end,
+                    "global_start": global_offset + start,
+                    "global_end": global_offset + end,
+                    "text": str(cue["text"]),
+                    "source_url": source_url,
+                    "video_id": manifest["video"].get("id"),
+                }
+            )
+        global_offset += duration
+    return events
+
+
+def event_text(event: dict[str, Any]) -> str:
+    return f'[{event["segment"]} {INGEST.format_timestamp(event["local_start"])}] {event["text"]}'
+
+
+def expand_context(events: list[dict[str, Any]], start: int, end: int, overlap_chars: int) -> tuple[int, int]:
+    context_start = start
+    used = 0
+    while context_start > 0 and used < overlap_chars:
+        context_start -= 1
+        used += len(event_text(events[context_start])) + 1
+    context_end = end
+    used = 0
+    while context_end < len(events) and used < overlap_chars:
+        used += len(event_text(events[context_end])) + 1
+        context_end += 1
+    return context_start, context_end
+
+
+def chunk_events(
+    events: list[dict[str, Any]], target_chars: int = 24000, overlap_chars: int = 1800
+) -> list[dict[str, Any]]:
+    if target_chars < 1000:
+        raise ValueError("target_chars must be at least 1000")
+    chunks: list[dict[str, Any]] = []
+    start = 0
+    while start < len(events):
+        end = start
+        used = 0
+        while end < len(events):
+            size = len(event_text(events[end])) + 1
+            if end > start and used + size > target_chars:
+                break
+            used += size
+            end += 1
+        context_start, context_end = expand_context(events, start, end, overlap_chars)
+        chunks.append(
+            {
+                "chunk_id": f"chunk-{len(chunks) + 1:03d}",
+                "primary_start_index": start,
+                "primary_end_index": end,
+                "context_start_index": context_start,
+                "context_end_index": context_end,
+                "first_evidence": {
+                    "segment": events[start]["segment"],
+                    "seconds": events[start]["local_start"],
+                },
+                "last_evidence": {
+                    "segment": events[end - 1]["segment"],
+                    "seconds": events[end - 1]["local_end"],
+                },
+                "events": events[context_start:context_end],
+            }
+        )
+        start = end
+    return chunks
+
+
+def write_combined_package(
+    args: argparse.Namespace,
+    combined_dir: Path,
+    resolved: list[tuple[SegmentSpec, Path, dict[str, Any]]],
+    bilingual: dict[str, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    combined_dir.mkdir(parents=True, exist_ok=True)
+    events = build_combined_events(resolved)
+    segment_rows: list[dict[str, Any]] = []
+    frames: list[dict[str, Any]] = []
+    for spec, package, manifest in resolved:
+        destination = combined_dir / "segments" / spec.label
+        for name in ("manifest.json", "transcript.json", "transcript.md"):
+            copy_file(package / name, destination / name)
+        row = {
+            "id": spec.label,
+            "source": spec.source,
+            "package": str(package),
+            "video_id": manifest["video"].get("id"),
+            "title": manifest["video"].get("title"),
+            "duration_seconds": manifest["video"].get("duration_seconds"),
+            "url": manifest["video"].get("url") or spec.source,
+            "transcript_segments": manifest.get("transcript", {}).get("segment_count"),
+            "bilingual_cues": len(bilingual.get(spec.label, [])),
+        }
+        segment_rows.append(row)
+        for frame in manifest.get("visual_evidence", {}).get("frames", []):
+            frames.append({**frame, "segment": spec.label, "url": row["url"]})
+    segments_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "lecture": args.lecture,
+        "course": args.course,
+        "segments": segment_rows,
+    }
+    combined_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "course": args.course,
+        "lecture": args.lecture,
+        "timeline": "segment-local timestamps are authoritative; global timestamps are for chunk ordering only",
+        "event_count": len(events),
+        "events": events,
+    }
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "pipeline_version": PIPELINE_VERSION,
+        "course": args.course,
+        "lecture": args.lecture,
+        "videos": [
+            {
+                "segment": item["id"],
+                "id": item["video_id"],
+                "title": item["title"],
+                "duration_seconds": item["duration_seconds"],
+                "url": item["url"],
+            }
+            for item in segment_rows
+        ],
+        "transcript": {"event_count": len(events), "complete_timeline": True},
+        "visual_evidence": {"sampled_frame_count": len(frames), "frames": frames},
+        "artifacts": {"directory": str(combined_dir.resolve())},
+        "limitations": [
+            "Analysis uses the complete timestamped transcript and sampled frames, not exhaustive frame-by-frame viewing.",
+            "Translations are study aids; original subtitles remain the evidence baseline.",
+        ],
+    }
+    (combined_dir / "segments.json").write_text(
+        json.dumps(segments_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (combined_dir / "combined-transcript.json").write_text(
+        json.dumps(combined_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (combined_dir / "transcript.json").write_text(
+        json.dumps({"schema_version": 1, "segments": events}, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    transcript_lines = [f"# {args.course} {args.lecture} complete transcript", ""]
+    transcript_lines.extend(event_text(event) for event in events)
+    transcript_text = "\n\n".join(transcript_lines) + "\n"
+    (combined_dir / "transcript.md").write_text(transcript_text, encoding="utf-8")
+    (combined_dir / "analysis-input.md").write_text(transcript_text, encoding="utf-8")
+    (combined_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    chunks = chunk_events(events, args.chunk_chars, args.overlap_chars)
+    chunk_dir = combined_dir / "analysis" / "chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    for chunk in chunks:
+        (chunk_dir / f'{chunk["chunk_id"]}.input.json').write_text(
+            json.dumps(chunk, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return events, chunks, manifest
+
+
+class PipelineState:
+    def __init__(self, path: Path, signature: str):
+        self.path = path
+        if path.exists():
+            current = read_json(path)
+        else:
+            current = {}
+        if current.get("signature") != signature:
+            current = {
+                "schema_version": SCHEMA_VERSION,
+                "pipeline_version": PIPELINE_VERSION,
+                "signature": signature,
+                "created_at": utc_now(),
+                "stages": {},
+            }
+        self.payload = current
+        self.write()
+
+    def write(self) -> None:
+        self.payload["updated_at"] = utc_now()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(self.path)
+
+    def mark(self, stage: str, status: str, **details: Any) -> None:
+        self.payload.setdefault("stages", {})[stage] = {
+            "status": status,
+            "updated_at": utc_now(),
+            **details,
+        }
+        self.write()
+
+
+def chat_completions_endpoint(base_url: str) -> str:
+    endpoint = base_url.rstrip("/")
+    return endpoint if endpoint.endswith("/chat/completions") else endpoint + "/chat/completions"
+
+
+def content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(item.get("text") or "") if isinstance(item, dict) else str(item)
+            for item in content
+        )
+    return str(content or "")
+
+
+def extract_json_object(value: str) -> dict[str, Any]:
+    text = value.strip()
+    fence = JSON_FENCE_RE.search(text)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        for index, character in enumerate(text):
+            if character != "{":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(text[index:])
+                break
+            except json.JSONDecodeError:
+                continue
+        else:
+            raise RuntimeError("Provider response did not contain a JSON object")
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Provider response JSON was not an object")
+    return parsed
+
+
+def complete_json(
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int = 240,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    request = urllib.request.Request(
+        chat_completions_endpoint(base_url),
+        data=json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            choices = payload.get("choices") or []
+            if not choices:
+                raise RuntimeError("Provider returned no choices")
+            content = content_text(choices[0].get("message", {}).get("content"))
+            if not content.strip():
+                raise RuntimeError("Provider returned an empty message")
+            return extract_json_object(content), payload.get("usage") or {}
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(2**attempt)
+    raise RuntimeError(f"OpenAI-compatible request failed after 3 attempts: {last_error}")
+
+
+def chunk_prompt(chunk: dict[str, Any]) -> str:
+    schema = {
+        "coverage": [{"segment": "02.1", "start_seconds": 0, "end_seconds": 60}],
+        "teaching_sequences": [
+            {
+                "title": "sequence title",
+                "motivation": "question or tension",
+                "first_example": "first concrete example",
+                "generalization": "rule derived from the example",
+                "harder_case_or_limit": "counterexample, harder case, or boundary",
+                "conclusion": "durable conclusion",
+                "transition": "why the instructor moves next",
+                "evidence": [
+                    {"segment": "02.1", "seconds": 12.0, "quote": "short exact transcript quote"}
+                ],
+            }
+        ],
+        "concepts": [
+            {
+                "id": "normalized-id",
+                "term": "Term",
+                "brief_definition": "definition",
+                "why_it_matters": "role",
+                "prerequisite_ids": [],
+                "evidence": [{"segment": "02.1", "seconds": 12.0}],
+            }
+        ],
+        "misconceptions": ["misconception and correction"],
+        "omitted_or_low_value": [{"segment": "02.1", "start_seconds": 0, "end_seconds": 5, "reason": "logistics"}],
+    }
+    transcript = "\n".join(event_text(item) for item in chunk["events"])
+    return (
+        "Extract the instructor's teaching logic from this consecutive computer-course transcript chunk. "
+        "Analyze the primary range; surrounding events are context and may overlap another chunk. Preserve examples, "
+        "reasoning, limitations, and transitions rather than producing a topic list. Direct course claims require exact "
+        "segment-local timestamps. Mark uncertainty instead of inventing intent. Return only one JSON object matching "
+        f"this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
+        f"Primary event indexes: {chunk['primary_start_index']}..{chunk['primary_end_index'] - 1}\n\n{transcript}"
+    )
+
+
+def analyze_chunks(
+    args: argparse.Namespace,
+    combined_dir: Path,
+    chunks: list[dict[str, Any]],
+    api_key: str,
+) -> list[dict[str, Any]]:
+    analysis_dir = combined_dir / "analysis" / "chunks"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+
+    def analyze_one(chunk: dict[str, Any]) -> dict[str, Any]:
+        prompt = chunk_prompt(chunk)
+        signature = sha256_json(
+            {
+                "version": CHUNK_PROMPT_VERSION,
+                "model": args.analysis_model,
+                "base_url": args.base_url,
+                "prompt": prompt,
+            }
+        )
+        cache_path = analysis_dir / f'{chunk["chunk_id"]}.{signature[:16]}.result.json'
+        if cache_path.exists() and not args.refresh_analysis:
+            return read_json(cache_path)
+        result, usage = complete_json(
+            args.base_url,
+            api_key,
+            args.analysis_model,
+            "You are a rigorous computer-science course analyst. Output valid JSON only.",
+            prompt,
+            args.analysis_timeout,
+        )
+        payload = {"schema_version": 1, "signature": signature, "usage": usage, "result": result}
+        cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.analysis_workers, len(chunks))) as pool:
+        return list(pool.map(analyze_one, chunks))
+
+
+def synthesis_prompt(
+    args: argparse.Namespace,
+    full_transcript: str,
+    chunk_results: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> str:
+    schema = {
+        "title": "article title",
+        "article_markdown": "complete narrative Chinese technical article with citations",
+        "thirty_second_review": ["dense point"],
+        "learning_objectives": ["objective"],
+        "course_map": ["prerequisite -> mechanism -> consequence"],
+        "timeline": [{"segment": "02.1", "start_seconds": 0, "end_seconds": 120, "role": "teaching role"}],
+        "concepts": [
+            {
+                "id": "normalized-id",
+                "term": "中文名（English term）",
+                "brief_definition": "one sentence",
+                "importance": "core",
+                "why_it_matters": "system role",
+                "mechanism": "concrete mechanism",
+                "analogy": "analogy and exact boundary",
+                "misconception": "common error and correction",
+                "prerequisite_ids": [],
+                "depth": 0,
+                "status": "new",
+                "evidence": [{"segment": "02.1", "seconds": 12.0, "url": "source URL"}],
+            }
+        ],
+        "arguments": ["argument with evidence citation"],
+        "misconceptions": ["misconception and correction"],
+        "memory_anchors": ["contrast or causal chain"],
+        "recall_questions": [{"question": "question", "answer": "answer"}],
+        "transfer_questions": ["new application question"],
+        "omitted_ledger": [{"segment": "02.1", "start_seconds": 0, "end_seconds": 5, "reason": "logistics"}],
+    }
+    extracted = [item["result"] for item in chunk_results]
+    fast_mode = bool(getattr(args, "fast_analysis", False))
+    source_evidence = (
+        "FAST MODE: use the validated structured chunk extractions below as the authoritative evidence index. "
+        "The complete transcript is intentionally omitted to reduce latency; do not invent claims or timestamps."
+        if fast_mode
+        else "COMPLETE ORIGINAL TRANSCRIPT (authoritative evidence; read it in full):\n" + full_transcript
+    )
+    return (
+        f"Create the primary lecture-replacement artifact for {args.course} {args.lecture}. The learner wants to "
+        "recover about 90% of durable technical knowledge by reading. Write a coherent Chinese engineering article, "
+        "not a transcript dump, outline, glossary, or timestamp tour. Reconstruct each teaching sequence as motivation "
+        "-> first example -> generalization -> harder case/limit -> conclusion -> transition. Explain mechanisms from a "
+        "computer-systems perspective, use appropriate abstraction and small examples, and retain important English "
+        "terms. Every statement attributed to the course needs a segment-local timestamp link. Mark model-created "
+        "clarification as '补充解释' and uncertain connection as '辅助推断'. Cover every video segment. "
+        "Use exact evidence syntax such as [02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). Return only one "
+        f"JSON object matching this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
+        f"SOURCE MANIFEST:\n{json.dumps(manifest, ensure_ascii=False)}\n\n"
+        f"STRUCTURED CHUNK EXTRACTIONS:\n{json.dumps(extracted, ensure_ascii=False)}\n\n"
+        + source_evidence
+    )
+
+
+def validate_synthesis(result: dict[str, Any], segment_labels: list[str], transcript_chars: int) -> None:
+    article = result.get("article_markdown")
+    if not isinstance(article, str) or len(article.strip()) < max(2500, min(12000, transcript_chars // 10)):
+        raise RuntimeError("Synthesis article is too short for the source transcript")
+    missing = [
+        label
+        for label in segment_labels
+        if not re.search(rf"\[{re.escape(label)}\s+\d{{2}}:\d{{2}}:\d{{2}}\]", article)
+    ]
+    if missing:
+        raise RuntimeError(
+            "Synthesis article has no segment-local timestamp citation from: " + ", ".join(missing)
+        )
+    concepts = result.get("concepts")
+    if not isinstance(concepts, list) or not 5 <= len(concepts) <= 20:
+        raise RuntimeError("Synthesis must contain 5-20 core concepts")
+    required_lists = (
+        "thirty_second_review",
+        "learning_objectives",
+        "course_map",
+        "timeline",
+        "arguments",
+        "misconceptions",
+        "memory_anchors",
+        "recall_questions",
+        "omitted_ledger",
+    )
+    missing_lists = [name for name in required_lists if not isinstance(result.get(name), list)]
+    if missing_lists:
+        raise RuntimeError(f"Synthesis is missing list fields: {', '.join(missing_lists)}")
+
+
+def normalized_concept_id(value: str) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return normalized or hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def edge_creates_cycle(graph: dict[str, list[str]], node: str, prerequisite: str) -> bool:
+    pending = [prerequisite]
+    seen: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current == node:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        pending.extend(graph.get(current, []))
+    return False
+
+
+def normalize_synthesis(result: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    videos = {
+        str(item["segment"]): {
+            "duration": float(item.get("duration_seconds") or 0),
+            "url": item.get("url"),
+        }
+        for item in manifest.get("videos", [])
+        if isinstance(item, dict) and item.get("segment")
+    }
+    concepts: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    alias_ids: dict[str, str] = {}
+    for raw in result.get("concepts", []):
+        if not isinstance(raw, dict) or not str(raw.get("term") or "").strip():
+            continue
+        term = str(raw["term"]).strip()
+        requested = normalized_concept_id(str(raw.get("id") or term))
+        concept_id = requested
+        suffix = 2
+        while concept_id in used_ids:
+            concept_id = f"{requested}-{suffix}"
+            suffix += 1
+        used_ids.add(concept_id)
+        alias_ids[str(raw.get("id") or requested)] = concept_id
+        evidence: list[dict[str, Any]] = []
+        for item in raw.get("evidence", []):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("segment") or "")
+            if label not in videos:
+                continue
+            seconds = float(item.get("seconds") or 0)
+            if seconds < 0 or (videos[label]["duration"] and seconds > videos[label]["duration"] + 1):
+                continue
+            evidence.append(
+                {
+                    "segment": label,
+                    "seconds": round(seconds, 3),
+                    "url": item.get("url") or videos[label]["url"],
+                }
+            )
+        if not evidence:
+            continue
+        concepts.append(
+            {
+                **raw,
+                "id": concept_id,
+                "term": term,
+                "brief_definition": str(raw.get("brief_definition") or "").strip(),
+                "importance": raw.get("importance") if raw.get("importance") in {"core", "support"} else "core",
+                "depth": 0,
+                "status": raw.get("status") if raw.get("status") in {"new", "understood", "unclear"} else "new",
+                "evidence": evidence,
+            }
+        )
+    known = {item["id"] for item in concepts}
+    graph: dict[str, list[str]] = {}
+    for concept in concepts:
+        prerequisites: list[str] = []
+        for raw_id in concept.get("prerequisite_ids", []):
+            prerequisite = alias_ids.get(str(raw_id), normalized_concept_id(str(raw_id)))
+            if prerequisite not in known or prerequisite == concept["id"] or prerequisite in prerequisites:
+                continue
+            trial = {**graph, concept["id"]: prerequisites}
+            if not edge_creates_cycle(trial, concept["id"], prerequisite):
+                prerequisites.append(prerequisite)
+        concept["prerequisite_ids"] = prerequisites
+        graph[concept["id"]] = prerequisites
+    normalized = {**result, "concepts": concepts}
+    return normalized
+
+
+def evidence_text(item: dict[str, Any]) -> str:
+    label = str(item.get("segment") or "?")
+    seconds = float(item.get("seconds") or item.get("start_seconds") or 0)
+    return f"{label} {INGEST.format_timestamp(seconds)}"
+
+
+def render_notes(args: argparse.Namespace, result: dict[str, Any]) -> str:
+    lines = [f"# {args.course} {args.lecture} 课程笔记", "", "## 30 秒回顾", ""]
+    lines.extend(f"- {item}" for item in result["thirty_second_review"])
+    lines.extend(["", "## 学习目标", ""])
+    lines.extend(f"- {item}" for item in result["learning_objectives"])
+    lines.extend(["", "## 课程地图", ""])
+    lines.extend(f"- {item}" for item in result["course_map"])
+    lines.extend(["", "## 完整时间线", ""])
+    for item in result["timeline"]:
+        lines.append(f"- {evidence_text(item)}：{item.get('role', '')}")
+    lines.extend(["", "## 核心概念", ""])
+    for item in result["concepts"]:
+        evidence = "、".join(evidence_text(row) for row in item.get("evidence", []))
+        lines.append(f"- **{item['term']}**：{item['brief_definition']}（{evidence}）")
+    lines.extend(["", "## 关键论证", ""])
+    lines.extend(f"- {item}" for item in result["arguments"])
+    lines.extend(["", "## 常见误区", ""])
+    lines.extend(f"- {item}" for item in result["misconceptions"])
+    lines.extend(["", "## 压缩内容账本", ""])
+    for item in result["omitted_ledger"]:
+        lines.append(f"- {evidence_text(item)}：{item.get('reason', '')}")
+    return "\n".join(lines) + "\n"
+
+
+def render_review(args: argparse.Namespace, result: dict[str, Any]) -> str:
+    lines = [f"# {args.course} {args.lecture} 主动回忆", "", "## 记忆锚点", ""]
+    lines.extend(f"- {item}" for item in result["memory_anchors"])
+    lines.extend(["", "## 自测", ""])
+    for item in result["recall_questions"]:
+        lines.extend([f"### {item['question']}", "", "<details><summary>答案</summary>", "", str(item["answer"]), "", "</details>", ""])
+    lines.extend(["## 迁移问题", ""])
+    lines.extend(f"- {item}" for item in result.get("transfer_questions", []))
+    return "\n".join(lines) + "\n"
+
+
+def publish_analysis(
+    args: argparse.Namespace,
+    combined_dir: Path,
+    result: dict[str, Any],
+) -> list[str]:
+    artifacts = {
+        "lecture-article.md": result["article_markdown"].rstrip() + "\n",
+        "course-notes.md": render_notes(args, result),
+        "review.md": render_review(args, result),
+        "concepts.json": json.dumps(
+            {"schema_version": 1, "concepts": result["concepts"]}, ensure_ascii=False, indent=2
+        ) + "\n",
+    }
+    protected: list[str] = []
+    for name, content in artifacts.items():
+        path = combined_dir / name
+        if path.exists() and not args.overwrite_analysis:
+            protected.append(name)
+            continue
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(path)
+    return protected
+
+
+def analyze_course(
+    args: argparse.Namespace,
+    combined_dir: Path,
+    chunks: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    if not args.base_url:
+        raise RuntimeError("--base-url is required for course analysis")
+    api_key = os.environ.get(args.api_key_env)
+    if not api_key:
+        raise RuntimeError(f"Environment variable {args.api_key_env} is empty")
+    chunk_results = analyze_chunks(args, combined_dir, chunks, api_key)
+    full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
+    prompt = synthesis_prompt(args, full_transcript, chunk_results, manifest)
+    signature = sha256_json(
+        {
+            "version": SYNTHESIS_PROMPT_VERSION,
+            "model": args.analysis_model,
+            "base_url": args.base_url,
+            "prompt": prompt,
+        }
+    )
+    cache_path = combined_dir / "analysis" / f"synthesis-{signature[:16]}.json"
+    if cache_path.exists() and not args.refresh_analysis:
+        cached = read_json(cache_path)
+        result = cached["result"]
+    else:
+        result, usage = complete_json(
+            args.base_url,
+            api_key,
+            args.analysis_model,
+            "You write rigorous Chinese computer-science lecture-replacement articles. Output valid JSON only.",
+            prompt,
+            args.analysis_timeout,
+        )
+        cached = {"schema_version": 1, "signature": signature, "usage": usage, "result": result}
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
+    result = normalize_synthesis(result, manifest)
+    validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript))
+    return result, publish_analysis(args, combined_dir, result)
+
+
+def render_cached_analysis(
+    args: argparse.Namespace,
+    combined_dir: Path,
+    manifest: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Publish an already accepted synthesis without making any model calls.
+
+    This is intentionally separate from ``analyze_course``: changing Markdown
+    layout or rebuilding an Obsidian Vault should never require sending the
+    complete transcript to the provider again.
+    """
+    analysis_dir = combined_dir / "analysis"
+    candidates = sorted(analysis_dir.glob("synthesis-*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    if not candidates:
+        raise RuntimeError("No cached synthesis found; run one normal analysis first")
+    full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
+    for path in candidates:
+        try:
+            payload = read_json(path)
+            result = normalize_synthesis(payload["result"], manifest)
+            validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript))
+            return result, publish_analysis(args, combined_dir, result)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            continue
+    raise RuntimeError("No valid cached synthesis could be rendered")
+
+
+def pipeline_signature(args: argparse.Namespace, specs: list[SegmentSpec]) -> str:
+    return sha256_json(
+        {
+            "pipeline_version": PIPELINE_VERSION,
+            "course": args.course,
+            "lecture": args.lecture,
+            "segments": [dataclasses.asdict(item) | {"package": str(item.package) if item.package else None} for item in specs],
+            "translation_provider": args.translation_provider,
+            "translation_model": args.translation_model,
+            "translation_base_url": args.translation_base_url or args.base_url,
+            "analysis_model": args.analysis_model,
+            "chunk_chars": args.chunk_chars,
+            "overlap_chars": args.overlap_chars,
+        }
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--segment", action="append", default=[], metavar="LABEL=URL")
+    parser.add_argument("--segment-package", action="append", default=[], metavar="LABEL=PATH")
+    parser.add_argument("--playlist", help="Playlist URL; matching numbered lecture snippets are discovered")
+    parser.add_argument("--course", default="CS61C")
+    parser.add_argument("--lecture", default="lec01")
+    parser.add_argument("--output-root", type=Path, default=Path("course-study"))
+    parser.add_argument("--combined-dir", type=Path)
+    parser.add_argument("--vault", type=Path)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--proxy")
+    parser.add_argument("--cookies-from-browser", choices=("chrome", "edge", "firefox"))
+    parser.add_argument("--language", default="auto")
+    parser.add_argument("--whisper-model", default="small")
+    parser.add_argument("--force-whisper", action="store_true")
+    parser.add_argument("--total-frames", type=int, default=36)
+    parser.add_argument("--scene-threshold", type=float, default=0.28)
+    parser.add_argument("--socket-timeout", type=int, default=20)
+    parser.add_argument("--retries", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--translation-provider", choices=("argos", "openai-compatible"), default="argos")
+    parser.add_argument("--translation-model", default="gpt-5-mini")
+    parser.add_argument("--translation-base-url", help="Optional translation-only OpenAI-compatible base URL")
+    parser.add_argument("--translation-api-key-env", help="Optional translation-only API key environment variable")
+    parser.add_argument("--install-argos-model", action="store_true")
+    parser.add_argument("--target-seconds", type=float, default=9.0)
+    parser.add_argument("--max-seconds", type=float, default=12.0)
+    parser.add_argument("--base-url", help="OpenAI-compatible base URL, including /v1 when required")
+    parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    parser.add_argument("--analysis-model", default="gpt-5")
+    parser.add_argument("--analysis-workers", type=int, default=4)
+    parser.add_argument("--analysis-timeout", type=int, default=240)
+    parser.add_argument("--chunk-chars", type=int, default=24000)
+    parser.add_argument("--overlap-chars", type=int, default=1800)
+    parser.add_argument(
+        "--fast-analysis",
+        action="store_true",
+        help="Omit the duplicate full transcript from synthesis; rely on validated chunk evidence",
+    )
+    parser.add_argument("--refresh-analysis", action="store_true")
+    parser.add_argument("--overwrite-analysis", action="store_true")
+    parser.add_argument(
+        "--render-only",
+        action="store_true",
+        help="Publish the newest valid cached synthesis without calling an AI provider",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.output_root = args.output_root.expanduser().resolve()
+    state: PipelineState | None = None
+    if args.proxy:
+        os.environ["HTTP_PROXY"] = args.proxy
+        os.environ["HTTPS_PROXY"] = args.proxy
+    try:
+        specs = parse_segment_specs(args.segment)
+        packages = parse_package_specs(args.segment_package)
+        if args.playlist:
+            discovered = discover_playlist_segments(
+                args.playlist, args.lecture, args.proxy, args.cookies_from_browser
+            )
+            by_label = {item.label: item for item in [*discovered, *specs]}
+            specs = sorted(by_label.values(), key=lambda item: tuple(int(part) for part in item.label.split(".")))
+        if packages:
+            existing = {item.label for item in specs}
+            for label, package in packages.items():
+                if label not in existing:
+                    if not valid_package(package):
+                        raise RuntimeError(f"Invalid acquisition package for {label}: {package}")
+                    source = str(read_json(package / "manifest.json")["video"].get("url") or package)
+                    specs.append(SegmentSpec(label=label, source=source, package=package))
+            specs.sort(key=lambda item: tuple(int(part) for part in item.label.split(".")))
+        if not specs:
+            parser.error("provide at least one --segment, --segment-package, or --playlist")
+        args.lecture = args.lecture.lower()
+        if not args.lecture.startswith("lec"):
+            args.lecture = f"lec{normalize_segment_label(args.lecture).split('.', 1)[0]}"
+        combined_dir = (
+            args.combined_dir.expanduser().resolve()
+            if args.combined_dir
+            else args.output_root / f"{INGEST.safe_component(args.course)}-{args.lecture}-study"
+        )
+        state = PipelineState(combined_dir / "pipeline-manifest.json", pipeline_signature(args, specs))
+        state.mark("acquisition", "running")
+        resolved = resolve_packages(args, specs)
+        state.mark(
+            "acquisition",
+            "complete",
+            packages={item.label: str(package) for item, package, _ in resolved},
+        )
+        state.mark("translation", "running")
+        bilingual = translate_packages(args, resolved, combined_dir)
+        state.mark("translation", "complete", cues=sum(len(value) for value in bilingual.values()))
+        state.mark("preparation", "running")
+        events, chunks, manifest = write_combined_package(args, combined_dir, resolved, bilingual)
+        state.mark("preparation", "complete", events=len(events), chunks=len(chunks))
+        if args.prepare_only:
+            state.mark("analysis", "skipped", reason="prepare-only")
+        elif args.render_only:
+            _, protected = render_cached_analysis(args, combined_dir, manifest)
+            state.mark("analysis", "complete", mode="render-only", protected_existing_files=protected)
+        else:
+            state.mark("analysis", "running")
+            _, protected = analyze_course(args, combined_dir, chunks, manifest)
+            state.mark("analysis", "complete", protected_existing_files=protected)
+        if args.vault:
+            if args.prepare_only:
+                state.mark("vault", "skipped", reason="analysis artifacts are not available in prepare-only mode")
+            else:
+                builder = load_sibling("build_obsidian_vault")
+                exit_code = builder.build_package(
+                    combined_dir,
+                    args.vault.expanduser().resolve(),
+                    args.course,
+                    args.lecture,
+                    None,
+                    overwrite_article=args.overwrite_analysis,
+                )
+                if exit_code:
+                    raise RuntimeError(f"Vault synchronization failed with exit code {exit_code}")
+                state.mark("vault", "complete", path=str(args.vault.expanduser().resolve()))
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "package": str(combined_dir),
+                    "segments": len(resolved),
+                    "events": len(events),
+                    "chunks": len(chunks),
+                    "prepare_only": args.prepare_only,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        if state is not None:
+            for stage, details in state.payload.get("stages", {}).items():
+                if details.get("status") == "running":
+                    state.mark(stage, "failed", error=str(exc))
+        log(str(exc))
+        print(json.dumps({"schema_version": 1, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

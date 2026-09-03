@@ -1,0 +1,6 @@
+yt-dlp>=2025.1.1
+faster-whisper>=1.1.0
+truststore>=0.10.0
+openai-whisper>=20250625
+argostranslate>=1.11.0
+requests>=2.32.0

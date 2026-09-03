@@ -1,0 +1,4 @@
+interface:
+  display_name: "Computer Course Study"
+  short_description: "Turn technical videos into evidence-linked study notes"
+  default_prompt: "Process this computer-course lecture as a learning proxy. Produce a coherent Chinese lecture-replacement article plus bilingual evidence, concepts, and active-recall notes."
