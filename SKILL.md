@@ -7,6 +7,12 @@ description: Turn computer-science course videos or local media into evidence-li
 
 Act as a course-learning proxy, not a transcript formatter. The learner wants the important knowledge without watching every minute, while retaining enough evidence to verify the compression.
 
+## Read the learner's course profile first
+
+If the workspace has a `course-profiles/` folder, read `course-profiles/_defaults/requirements.md` and then `course-profiles/<course>/requirements.md` before planning or writing anything; without one, `profiles/_defaults/requirements.md` in this Skill is the baseline. They record how this learner wants material converted; the course file overrides the defaults, and both override the defaults in this Skill. Put new per-course preferences, lecture specs, caption corrections, and course-specific checks there (start a course by copying `profiles/_new-course/`), publish from the workspace with `scripts/publish_course.py <course> <lectures>`, find figures and caption windows with `scripts/inspect_context.py`, and do not create per-batch scripts in the workspace root. Already-published lectures are skipped unless `--republish` is given, because republishing rewrites managed blocks the learner may have edited in the Vault.
+
+For offline translation, point `ARGOS_MODEL_FILE` at the single shared `.argosmodel` (see `translation.argos_model_file` in the profile) instead of keeping another copy in the workspace.
+
 ## Prefer the reusable pipeline
 
 For a complete lecture package, especially a lecture split across numbered videos, read `references/course-pipeline.md` and run `scripts/study_course.py`. The pipeline owns acquisition, translation, segment-local timelines, chunk coverage, caches, model calls, artifact publication, and optional Vault synchronization. Do not manually orchestrate those stages when the script supports the request.

@@ -1,0 +1,17 @@
+{
+  "id": "replace-with-folder-name",
+  "course": "COURSE",
+  "title": "Full course title and term",
+  "source": "Where the videos come from and how lectures are split",
+  "tag_prefix": "course",
+  "paths": {
+    "vault": "<absolute path of this course's Obsidian vault>"
+  },
+  "batches": {
+    "lec01-03": {
+      "lectures": ["01", "02", "03"],
+      "specs": "lectures/lec01-03-specs.py",
+      "corrections": "lectures/lec01-03-caption-corrections.json"
+    }
+  }
+}

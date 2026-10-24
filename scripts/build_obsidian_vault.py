@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path
 
 
+# Obsidian tag namespace; callers set it per course (main() derives it from --course).
+TAG_PREFIX = "cs61c"
 OCCURRENCES_START = "<!-- occurrences:start -->"
 OCCURRENCES_END = "<!-- occurrences:end -->"
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*]')
@@ -98,7 +100,7 @@ def render_concept_note(
         "aliases:",
         *[f'  - "{item}"' for item in aliases],
         "tags:",
-        "  - cs61c/concept",
+        f"  - {TAG_PREFIX}/concept",
         f'status: "{concept.get("status", "new")}"',
         "---",
         "",
@@ -171,7 +173,7 @@ def add_lecture_frontmatter(
         "---",
         f'lecture_id: "{lecture}"',
         "tags:",
-        "  - cs61c/lecture",
+        f"  - {TAG_PREFIX}/lecture",
         "---",
         "",
         f"> {article_link}[[00-Course-Map|课程地图]] · [[indexes/Concept Index|概念索引]] · [[indexes/Lecture Index|讲次索引]]",
@@ -524,7 +526,7 @@ def build_package(
     )
     review = (source / "review.md").read_text(encoding="utf-8")
     (lecture_dir / f"{lecture}-review.md").write_text(
-        f"---\ntags:\n  - cs61c/review\n---\n\n[[lectures/{lecture}/{lecture}-notes|返回主笔记]]\n\n" + review,
+        f"---\ntags:\n  - {TAG_PREFIX}/review\n---\n\n[[lectures/{lecture}/{lecture}-notes|返回主笔记]]\n\n" + review,
         encoding="utf-8",
     )
 
@@ -581,7 +583,9 @@ def build_package(
 
 
 def main() -> int:
+    global TAG_PREFIX
     args = parse_args()
+    TAG_PREFIX = re.sub(r"\s+", "-", args.course.strip().lower())
     try:
         return build_package(
             args.source_package,

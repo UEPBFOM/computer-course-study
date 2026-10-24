@@ -1,0 +1,53 @@
+{
+  "_comment": "Skill-wide defaults. A workspace overrides them in course-profiles/_defaults/profile.json and per course in course-profiles/<course>/profile.json. Placeholders in {braces} are filled by scripts/course_engine.py.",
+  "lecture_id": "lec{num}",
+  "study_dir": "{course}-{lecture}-study",
+  "producer": "current-Codex-session",
+  "analysis_method": "complete-transcript-analysis-plus-inspected-keyframes",
+  "paths": {
+    "workspace": "."
+  },
+  "translation": {
+    "provider": "argos",
+    "argos_model_file": "",
+    "report_label": "Argos offline, selected frame contexts reviewed"
+  },
+  "style": {
+    "index_entry": "- [[lectures/{lecture}/{lecture}-lecture-article|{lecture} 代听课长文]] · [[lectures/{lecture}/{lecture}-notes|学习提纲]] · [[lectures/{lecture}/{lecture}-review|复习题]] · [[lectures/{lecture}/{lecture}-visual-context|关键帧上下文]] · [[lectures/{lecture}/{lecture}-subtitles|原文与中英字幕]]",
+    "indexes": {
+      "lecture_index_header": "# {course} Lecture Index\n",
+      "concept_index_header": "# {course} Concept Index\n",
+      "course_map_header": "# {course} Course Map\n",
+      "course_map_block": "## {lecture}：{title}\n\n"
+    },
+    "concept_increment": {
+      "block": "## {lecture} 的增量学习说明\n\n课程概念：{brief_definition}\n\n{mechanism}\n\n{analogy}\n\n边界：{misconception}\n\n先修导航：{prerequisites}\n\n课程证据：{evidence}",
+      "no_prerequisites": "见已有概念关系",
+      "occurrences_heading": "\n\n## 新增课程出现位置\n\n"
+    },
+    "figure": {
+      "heading": "### 关键帧｜{title}",
+      "source": "来源：{link}",
+      "visible": "**画面观察**：{text}",
+      "why": "**联系正文**：{text}",
+      "details_open": "<details><summary>展开：本帧对应的原文、中文及前后字幕</summary>",
+      "details_note": "> 下列英文保留原始字幕；这些关键帧附近的中文已结合上下文重译。方括号说明转写疑点或课堂口误，其余整轨中文仍以离线机翻为主。",
+      "before": "前文",
+      "current": "此刻",
+      "after": "后文",
+      "original_line": "> EN：{text}",
+      "translation_line": "> 中：{text}",
+      "inference_note": "见正文标记为辅助推断和补充例子的段落；不将其视作教师原话。"
+    },
+    "navigation": "## 复习与证据入口\n\n[[lectures/{lecture}/{lecture}-notes|30 秒回顾、章节与概念]] · [[lectures/{lecture}/{lecture}-review|主动回忆与答案]] · [[lectures/{lecture}/{lecture}-visual-context|全部抽样关键帧及字幕]] · [[lectures/{lecture}/{lecture}-subtitles|英文、中文、双语字幕]]\n\n### 跨讲概念导航\n\n{concepts}",
+    "subtitle_page": {
+      "header": "# {lecture} 字幕与来源\n\n> 原文为证据基准；中文是 Argos 离线机器翻译，未逐句人工校对。各片段使用独立本地时间轴，不拼接为一条虚假的连续视频字幕。\n\n",
+      "segment": "## {segment}\n\n[原视频]({url}) · {duration}\n\n- [英文 SRT](subtitles/{prefix}-en.srt)\n- [中文 SRT](subtitles/{prefix}-zh.srt)\n- [双语 SRT](subtitles/{prefix}-bilingual.srt)\n- [[lectures/{lecture}/subtitles/{prefix}-bilingual|可阅读双语全文]]\n\n"
+    },
+    "portable_frame_link": "![视频原帧](\\1)"
+  },
+  "batch_defaults": {
+    "course_map_concept_separator": " · ",
+    "sort_index_blocks": false
+  }
+}

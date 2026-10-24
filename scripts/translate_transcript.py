@@ -177,7 +177,12 @@ def enforce_glossary(source: str, translation: str) -> str:
     return result
 
 
-def find_argos_translation(install_model: bool):
+def find_argos_translation(install_model: bool, model_file: str | Path | None = None):
+    """Use the installed en->zh package, else install a local .argosmodel, else download.
+
+    model_file defaults to $ARGOS_MODEL_FILE, so one shared offline copy serves every
+    course instead of each workspace keeping (or re-splitting) its own download.
+    """
     try:
         import argostranslate.package as package
         import argostranslate.translate as translate
@@ -196,6 +201,10 @@ def find_argos_translation(install_model: bool):
         return None
 
     translation = resolve()
+    model_file = model_file or os.environ.get("ARGOS_MODEL_FILE")
+    if translation is None and model_file and Path(model_file).is_file():
+        package.install_from_path(Path(model_file))
+        translation = resolve()
     if translation is None and install_model:
         package.update_package_index()
         available = package.get_available_packages()
