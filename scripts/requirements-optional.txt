@@ -1,0 +1,4 @@
+# Fallback transcriber used only when a faster-whisper model cannot be downloaded.
+# It pulls in the full PyTorch stack (several GB); install it only if you need it:
+#   setup.ps1 -WithOpenAIWhisper      or      scripts/setup.sh --with-openai-whisper
+openai-whisper>=20250625

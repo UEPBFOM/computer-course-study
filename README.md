@@ -31,6 +31,8 @@ course-profiles/
 
 Start a new course by copying [profiles/_new-course](profiles/_new-course). Profile JSON is deep-merged in this order: `profiles/_defaults` → workspace `_defaults` → course `profile.json` → untracked `profile.local.json`. The Chinese wording of generated vault blocks (key-frame blocks, navigation, subtitle pages, index entries) lives under `style` in [profiles/_defaults/profile.json](profiles/_defaults/profile.json).
 
+Subtitle terminology is also per course: set `translation.glossary` to a bundled glossary from [profiles/_glossaries](profiles/_glossaries) (for example `computer-architecture`, written for CS61C) or to your own JSON file, and pass it to the pipeline with `--glossary`. No glossary is applied by default.
+
 ```bash
 cd <workspace>
 python <skill>/scripts/inspect_context.py <course> frames 15
@@ -43,13 +45,21 @@ Published lectures are skipped unless `--republish` is given, so hand edits made
 ## Setup
 
 ```powershell
-scripts\setup.ps1
+scripts\setup.ps1                      # Windows
 ```
 
-creates `.venv` and installs `scripts/requirements.txt`. For offline translation without re-downloading, set `ARGOS_MODEL_FILE` to a local `translate-en_zh-*.argosmodel`; the skill installs it into Argos on first use.
+```bash
+scripts/setup.sh                       # macOS / Linux / WSL
+```
+
+creates `.venv` and installs `scripts/requirements.txt`. `ffmpeg`/`ffprobe` must be on `PATH` for frame sampling; the setup scripts warn when they are missing. `openai-whisper` (a fallback transcriber that pulls in PyTorch) is optional: add `-WithOpenAIWhisper` / `--with-openai-whisper` to install `scripts/requirements-optional.txt`. For offline translation without re-downloading, set `ARGOS_MODEL_FILE` to a local `translate-en_zh-*.argosmodel`; the skill installs it into Argos on first use.
 
 ## Tests
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests
 ```
+
+## License
+
+[MIT](LICENSE). The license covers this repository's code and documentation only; notes, subtitles and frames generated from a course remain subject to that course's own terms.
