@@ -1,0 +1,63 @@
+{
+  "_comment": "Per-lecture teaching specs for this batch. Replace the example lecture '01' with your own lectures; keys must match batches.<batch>.lectures in profile.json. Keys inside 'figures' are frame indices from `inspect_context.py <course> frames <lecture>`.",
+  "01": {
+    "title": "Example Lecture Title: Core Problem and First Mechanism",
+    "review": [
+      "一句话概括本讲最核心的问题与机制。",
+      "说明该机制生效的前提条件与典型边界。"
+    ],
+    "objectives": [
+      "能解释为什么朴素做法会失败以及核心机制如何解决它。",
+      "能在小例子中手动追踪状态变化并指出边界条件。"
+    ],
+    "map": [
+      "动机问题 → 朴素方案的局限 → 核心机制 → 工程权衡与下一讲衔接。"
+    ],
+    "chapters": [
+      ["01.1", 0, "开场与动机问题", "support"],
+      ["01.1", 120, "核心机制与第一个具体例子", "core"],
+      ["01.1", 420, "边界情况与常见误区", "core"]
+    ],
+    "omissions": [
+      ["01.1", 0, "开场课程行政与自我介绍压缩为动机引入，不删减技术前提。"]
+    ],
+    "arguments": [
+      "课程内容 [01.1 00:02:00]：先定义不变量，再围绕不变量设计状态转移，能把复杂度局限在接口边界内。"
+    ],
+    "misconceptions": [
+      "把示例机器或示例参数的常数当成通用定理——错，它只是课堂演示条件。"
+    ],
+    "anchors": [
+      "先明确对象/状态，再追踪每一步操作改变了什么、保留了什么。"
+    ],
+    "questions": [
+      ["为什么朴素方案在边界输入下会失效？", "因为它没有显式维护长度/状态不变量，导致越界或状态错位。"]
+    ],
+    "transfer": [
+      "补充例子：把本讲机制迁移到一个规模扩大 10 倍的场景，指出首先遇到瓶颈的环节。"
+    ],
+    "concepts": [
+      {
+        "term": "Example Concept（示例概念）",
+        "id": "example-concept",
+        "brief_definition": "一句话说明该概念是什么、解决什么问题。",
+        "importance": "core",
+        "evidence": [
+          {"segment": "01.1", "seconds": 120}
+        ],
+        "prerequisite_ids": [],
+        "why_it_matters": "辅助推断：它在整个课程抽象层次中的位置与作用。",
+        "mechanism": "补充解释：它的具体工作流程、输入输出与不变量。",
+        "analogy": "补充例子：一个直观类比，以及该类比失效的确切边界。",
+        "misconception": "初学者最容易混淆的点及纠正。"
+      }
+    ],
+    "figures": {
+      "0": [
+        "关键帧标题",
+        "画面直接可见的图表、代码或公式内容（不含推测）。",
+        "联系正文：这张图在论证链条中证明或展示了什么。"
+      ]
+    }
+  }
+}

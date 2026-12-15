@@ -10,7 +10,7 @@
   "batches": {
     "lec01-03": {
       "lectures": ["01", "02", "03"],
-      "specs": "lectures/lec01-03-specs.py",
+      "specs": "lectures/lec01-03-specs.json",
       "corrections": "lectures/lec01-03-caption-corrections.json"
     }
   }

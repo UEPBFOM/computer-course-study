@@ -65,6 +65,7 @@ $env:COURSE_ANALYSIS_KEY = "..."
   --segment "02.2=https://www.youtube.com/watch?v=VIDEO2" `
   --output-root "<workspace>\course-study" `
   --translation-provider argos `
+  --glossary computer-architecture `
   --base-url "https://api.openai.com/v1" `
   --api-key-env COURSE_ANALYSIS_KEY `
   --analysis-model gpt-5 `
@@ -72,6 +73,8 @@ $env:COURSE_ANALYSIS_KEY = "..."
 ```
 
 For relay translation, select `--translation-provider openai-compatible` and set `--translation-model`. Use `--translation-base-url` and `--translation-api-key-env` only when translation uses a different endpoint or credential from analysis.
+
+`--glossary` takes the course profile's `translation.glossary`: a bundled name from `profiles/_glossaries/` or a path to a JSON file with `replacements` (Chinese output fixes) and `terms` (`{"source": "<English regex>", "target": "<canonical Chinese>"}`). Omit it for courses without a glossary. It is applied to new translations and re-applied to cached ones, so adding a term takes effect on the next run without re-translating; removing a term does not undo text already in the cache.
 
 For a faster first-pass synthesis on a slow relay, add `--fast-analysis`. Chunk extraction
 still sees the complete timestamped transcript in parallel, while the final synthesis request

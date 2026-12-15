@@ -10,6 +10,7 @@
   "translation": {
     "provider": "argos",
     "argos_model_file": "",
+    "glossary": "",
     "report_label": "Argos offline, selected frame contexts reviewed"
   },
   "style": {

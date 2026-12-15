@@ -13,6 +13,8 @@ If the workspace has a `course-profiles/` folder, read `course-profiles/_default
 
 For offline translation, point `ARGOS_MODEL_FILE` at the single shared `.argosmodel` (see `translation.argos_model_file` in the profile) instead of keeping another copy in the workspace.
 
+Terminology is per course, not built in. When the merged profile sets `translation.glossary`, pass it to `study_course.py` / `translate_transcript.py` as `--glossary <value>`: a bare name such as `computer-architecture` selects `profiles/_glossaries/<name>.json` in this Skill, anything else is a path to a JSON file with the same shape. Without it no term replacement is applied.
+
 ## Prefer the reusable pipeline
 
 For a complete lecture package, especially a lecture split across numbered videos, read `references/course-pipeline.md` and run `scripts/study_course.py`. The pipeline owns acquisition, translation, segment-local timelines, chunk coverage, caches, model calls, artifact publication, and optional Vault synchronization. Do not manually orchestrate those stages when the script supports the request.

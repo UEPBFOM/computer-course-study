@@ -10,59 +10,54 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 
 TERMINAL_RE = re.compile(r"[.!?][\"')\]]?$")
 SPEAKER_RE = re.compile(r"^[A-Z][A-Z .'-]{1,30}:\s")
-TERM_REPLACEMENTS = {
-    "摩尔法则": "摩尔定律",
-    "阿姆达尔法则": "阿姆达尔定律",
-    "安达尔定律": "阿姆达尔定律",
-    "指令集体系结构": "指令集架构",
-    "指令集结构": "指令集架构",
-    "记忆层次": "存储层次",
-    "内存层次结构": "存储层次",
-    "局部原则": "局部性原理",
-    "延时": "延迟",
-    "吞吐率": "吞吐量",
-    "地方和记忆等级原则": "局部性原理和存储层次",
-    "地方原则": "局部性原理",
-    "记忆等级": "存储层次",
-    "数据层面并行": "数据级并行",
-    "耐久和吞吐量": "延迟和吞吐量",
-    "暂时性": "延迟",
-    "多余的计算": "冗余计算",
-    "组装器": "汇编器",
-    "机器代码": "机器码",
-}
+GLOSSARY_DIR = Path(__file__).resolve().parents[1] / "profiles" / "_glossaries"
 
-SOURCE_GLOSSARY = [
-    (re.compile(r"\binstruction set architecture\b", re.I), "指令集架构（ISA）"),
-    (re.compile(r"\bassembly language\b", re.I), "汇编语言"),
-    (re.compile(r"\bassembler\b", re.I), "汇编器"),
-    (re.compile(r"\bmachine code\b|\bmachine language\b", re.I), "机器码"),
-    (re.compile(r"\babstraction\b", re.I), "抽象"),
-    (re.compile(r"\bMoore'?s law\b", re.I), "摩尔定律"),
-    (re.compile(r"\bDennard scaling\b", re.I), "Dennard 缩放"),
-    (re.compile(r"\bprinciple of locality\b|\blocality\b", re.I), "局部性（locality）"),
-    (re.compile(r"\bmemory hierarchy\b", re.I), "存储层次"),
-    (re.compile(r"\bdata-level parallelism\b", re.I), "数据级并行"),
-    (re.compile(r"\bthread-level parallelism\b", re.I), "线程级并行"),
-    (re.compile(r"\binstruction-level parallelism\b", re.I), "指令级并行"),
-    (re.compile(r"\bpipelining\b|\bpipeline\b", re.I), "流水线"),
-    (re.compile(r"\bAmdahl'?s law\b", re.I), "Amdahl 定律"),
-    (re.compile(r"\blatency\b", re.I), "延迟（latency）"),
-    (re.compile(r"\bthroughput\b", re.I), "吞吐量（throughput）"),
-    (re.compile(r"\bdependability\b", re.I), "可依赖性（dependability）"),
-    (re.compile(r"\bredundancy\b|\bredundant\b", re.I), "冗余（redundancy）"),
-    (re.compile(r"\bRAID\b", re.I), "RAID"),
-    (re.compile(r"\bECC(?: memory)?\b", re.I), "ECC 内存"),
-    (re.compile(r"\bdomain-specific\b", re.I), "领域专用"),
-    (re.compile(r"\bheterogeneous\b", re.I), "异构"),
-    (re.compile(r"\bRISC-?V\b", re.I), "RISC-V"),
-    (re.compile(r"\bbit flips?\b", re.I), "位翻转"),
-]
+
+class Glossary(NamedTuple):
+    """Course terminology: Chinese output fixes plus English-term -> canonical Chinese pairs."""
+
+    replacements: tuple[tuple[str, str], ...] = ()
+    terms: tuple[tuple[re.Pattern[str], str], ...] = ()
+
+
+EMPTY_GLOSSARY = Glossary()
+
+
+def resolve_glossary_path(value: str | Path) -> Path:
+    """A bare name such as 'computer-architecture' means profiles/_glossaries/<name>.json in this skill."""
+    text = str(value)
+    if not text.lower().endswith(".json") and "/" not in text and "\\" not in text:
+        return GLOSSARY_DIR / f"{text}.json"
+    return Path(text).expanduser()
+
+
+def load_glossary(value: str | Path | None) -> Glossary:
+    """Load a glossary JSON; no value means no course-specific terminology."""
+    if not value:
+        return EMPTY_GLOSSARY
+    path = resolve_glossary_path(value)
+    if not path.is_file():
+        bundled = ", ".join(sorted(item.stem for item in GLOSSARY_DIR.glob("*.json"))) or "none"
+        raise ValueError(f"Glossary not found: {path} (bundled glossaries: {bundled})")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    replacements = data.get("replacements", {})
+    terms = data.get("terms", [])
+    if not isinstance(replacements, dict) or not isinstance(terms, list):
+        raise ValueError(f"{path}: 'replacements' must be an object and 'terms' a list")
+    compiled = []
+    for index, item in enumerate(terms):
+        if not isinstance(item, dict) or not item.get("source") or not item.get("target"):
+            raise ValueError(f"{path}: terms[{index}] needs non-empty 'source' and 'target'")
+        try:
+            compiled.append((re.compile(item["source"], re.I), str(item["target"])))
+        except re.error as exc:
+            raise ValueError(f"{path}: terms[{index}] has an invalid regex: {exc}") from exc
+    return Glossary(tuple((str(old), str(new)) for old, new in replacements.items()), tuple(compiled))
 
 
 def clean_text(value: str) -> str:
@@ -159,18 +154,27 @@ def write_markdown(path: Path, cues: list[dict], title: str, source_url: str | N
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def normalize_terms(text: str) -> str:
+def normalize_terms(text: str, glossary: Glossary = EMPTY_GLOSSARY) -> str:
     result = clean_text(text)
-    for old, new in TERM_REPLACEMENTS.items():
+    for old, new in glossary.replacements:
         result = result.replace(old, new)
     return result
 
 
-def enforce_glossary(source: str, translation: str) -> str:
-    result = normalize_terms(translation)
+def enforce_glossary(source: str, translation: str, glossary: Glossary = EMPTY_GLOSSARY) -> str:
+    """Normalize terms; annotate a translated term once in place, append only terms that are truly absent.
+
+    Idempotent, so it is safe to re-apply to cached translations.
+    """
+    result = normalize_terms(translation, glossary)
     missing = []
-    for pattern, canonical in SOURCE_GLOSSARY:
-        if pattern.search(source) and canonical not in result:
+    for pattern, canonical in glossary.terms:
+        if not pattern.search(source) or canonical in result:
+            continue
+        core = canonical.split("（", 1)[0].strip()
+        if core and core != canonical and core in result:
+            result = result.replace(core, canonical, 1)
+        elif core not in result:
             missing.append(canonical)
     if missing:
         result += "【术语：" + "；".join(dict.fromkeys(missing)) + "】"
@@ -215,7 +219,7 @@ def find_argos_translation(install_model: bool, model_file: str | Path | None = 
         translation = resolve()
     if translation is None:
         raise RuntimeError("Argos en -> zh model is missing. Re-run with --install-model.")
-    return lambda value: normalize_terms(translation.translate(value))
+    return lambda value: clean_text(translation.translate(value))
 
 
 def translate_openai_compatible(texts: list[str], base_url: str, api_key: str, model: str) -> list[str]:
@@ -247,7 +251,7 @@ def translate_openai_compatible(texts: list[str], base_url: str, api_key: str, m
     translated = json.loads(match.group(0))
     if not isinstance(translated, list) or len(translated) != len(texts):
         raise RuntimeError("Translation response count did not match the request count.")
-    return [normalize_terms(str(item)) for item in translated]
+    return [clean_text(str(item)) for item in translated]
 
 
 def cache_key(text: str, provider: str, model: str) -> str:
@@ -263,13 +267,15 @@ def translate_cues(
     translator: Callable[[str], str] | None,
     base_url: str | None,
     api_key: str | None,
+    glossary: Glossary = EMPTY_GLOSSARY,
 ) -> tuple[list[dict], int]:
     cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
     missing: list[tuple[int, str, str]] = []
     for index, cue in enumerate(cues):
         key = cache_key(cue["text"], provider, model)
         if key in cache:
-            cue["translation"] = cache[key]
+            # The cache holds glossary-processed text; re-applying is a no-op unless the glossary gained terms.
+            cue["translation"] = enforce_glossary(cue["text"], cache[key], glossary)
         else:
             missing.append((index, key, cue["text"]))
 
@@ -278,7 +284,7 @@ def translate_cues(
         if missing and translator is None:
             raise RuntimeError("Argos translator is required for uncached cues")
         for position, (index, key, source) in enumerate(missing, 1):
-            value = enforce_glossary(source, translator(source))
+            value = enforce_glossary(source, translator(source), glossary)
             cues[index]["translation"] = value
             cache[key] = value
             translated_count += 1
@@ -296,7 +302,7 @@ def translate_cues(
                 try:
                     values = translate_openai_compatible([item[2] for item in batch], base_url, api_key, model)
                     for (index, key, source), value in zip(batch, values):
-                        value = enforce_glossary(source, value)
+                        value = enforce_glossary(source, value, glossary)
                         cues[index]["translation"] = value
                         cache[key] = value
                         translated_count += 1
@@ -329,11 +335,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default="gpt-5-mini")
     parser.add_argument("--target-seconds", type=float, default=9.0)
     parser.add_argument("--max-seconds", type=float, default=12.0)
+    parser.add_argument(
+        "--glossary",
+        help="course terminology JSON, or a bundled name such as computer-architecture; default: none",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    try:
+        glossary = load_glossary(args.glossary)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     if args.proxy:
         os.environ["HTTP_PROXY"] = args.proxy
         os.environ["HTTPS_PROXY"] = args.proxy
@@ -356,7 +370,7 @@ def main() -> int:
             raise SystemExit(f"Environment variable {args.api_key_env} is empty")
 
     cues, translated_count = translate_cues(
-        cues, cache_path, args.provider, model_key, translator, args.base_url, api_key
+        cues, cache_path, args.provider, model_key, translator, args.base_url, api_key, glossary
     )
     write_srt(args.output_dir / f"{args.prefix}-en.srt", cues, "en")
     write_srt(args.output_dir / f"{args.prefix}-zh.srt", cues, "zh")
