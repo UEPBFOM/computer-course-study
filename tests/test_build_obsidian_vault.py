@@ -1,17 +1,9 @@
-import importlib.util
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-
-SCRIPT = Path(__file__).parents[1] / "scripts" / "build_obsidian_vault.py"
-SPEC = importlib.util.spec_from_file_location("build_obsidian_vault", SCRIPT)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+from course_study import build_obsidian_vault as MODULE
 
 
 class ObsidianVaultTests(unittest.TestCase):

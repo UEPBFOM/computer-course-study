@@ -1,21 +1,13 @@
 import argparse
-import importlib.util
 import json
 import os
 import re
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-
-SCRIPT = Path(__file__).parents[1] / "scripts" / "study_course.py"
-SPEC = importlib.util.spec_from_file_location("study_course", SCRIPT)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+from course_study import study_course as MODULE
 
 
 def fake_package(root: Path, label: str, url: str, duration: float = 20.0) -> Path:
@@ -631,6 +623,53 @@ class ProviderAndPublishingTests(unittest.TestCase):
         self.assertEqual(len(captured), 2)
         self.assertIn("max_tokens", captured[0])
         self.assertEqual(captured[1]["max_completion_tokens"], 4096)
+
+    def test_profile_fills_defaults_and_cli_overrides_win(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles = root / "course-profiles"
+            (profiles / "_defaults").mkdir(parents=True)
+            (profiles / "demo").mkdir()
+            (profiles / "_defaults" / "profile.json").write_text(
+                json.dumps({"translation": {"argos_model_file": str(root / "m.argosmodel")}}),
+                encoding="utf-8",
+            )
+            (profiles / "demo" / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "id": "demo",
+                        "course": "CS186",
+                        "tag_prefix": "cs186",
+                        "paths": {"vault": str(root / "vault-from-profile")},
+                        "translation": {"provider": "argos", "glossary": "computer-architecture"},
+                        "batches": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw = ["--profile", "demo", "--profiles-dir", str(profiles)]
+            args = MODULE.build_parser().parse_args(raw)
+            MODULE.apply_profile_defaults(args, raw)
+            self.assertEqual(args.course, "CS186")
+            self.assertEqual(args.tag_prefix, "cs186")
+            self.assertEqual(args.output_root, root.resolve())
+            self.assertEqual(args.vault, root / "vault-from-profile")
+            self.assertEqual(args.glossary, "computer-architecture")
+            self.assertEqual(args.argos_model_file, root / "m.argosmodel")
+
+            raw_override = [
+                "--profile",
+                "demo",
+                "--profiles-dir",
+                str(profiles),
+                "--course",
+                "CUSTOM",
+                "--no-vault",
+            ]
+            args2 = MODULE.build_parser().parse_args(raw_override)
+            MODULE.apply_profile_defaults(args2, raw_override)
+            self.assertEqual(args2.course, "CUSTOM")
+            self.assertIsNone(args2.vault)
 
 
 if __name__ == "__main__":

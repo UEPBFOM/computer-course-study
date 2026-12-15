@@ -1,16 +1,7 @@
-import importlib.util
 import json
-import sys
 import unittest
-from pathlib import Path
 
-
-SCRIPT = Path(__file__).parents[1] / "scripts" / "ingest_video.py"
-SPEC = importlib.util.spec_from_file_location("ingest_video", SCRIPT)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+from course_study import ingest_video as MODULE
 
 
 class TranscriptParsingTests(unittest.TestCase):

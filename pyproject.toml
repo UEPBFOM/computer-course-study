@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "computer-course-study"
+version = "0.3.0"
+description = "Turn computer-science lecture videos into evidence-linked Chinese study packages and Obsidian vaults."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp>=2025.1.1",
+    "faster-whisper>=1.1.0",
+    "truststore>=0.10.0",
+    "argostranslate>=1.11.0",
+]
+
+[project.optional-dependencies]
+openai-whisper = ["openai-whisper>=20250625"]
+
+[project.scripts]
+course-ingest = "course_study.ingest_video:main"
+course-translate = "course_study.translate_transcript:main"
+course-study = "course_study.study_course:main"
+course-vault = "course_study.build_obsidian_vault:main"
+course-publish = "course_study.publish_course:main"
+course-inspect = "course_study.inspect_context:main"
+
+[tool.setuptools.packages.find]
+include = ["course_study*"]

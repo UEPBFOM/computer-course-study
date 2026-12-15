@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import os
 import sys
@@ -7,13 +6,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from course_study import course_engine as ENGINE
+from course_study import inspect_context
 
 SCRIPTS = Path(__file__).parents[1] / "scripts"
-SPEC = importlib.util.spec_from_file_location("course_engine", SCRIPTS / "course_engine.py")
-assert SPEC and SPEC.loader
-ENGINE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = ENGINE
-SPEC.loader.exec_module(ENGINE)
 
 
 VIDEOS = {
@@ -175,12 +171,9 @@ class SpecsLoadingTests(unittest.TestCase):
 
 class InspectContextTests(unittest.TestCase):
     def test_usage_message_without_arguments(self):
-        spec = importlib.util.spec_from_file_location("inspect_context", SCRIPTS / "inspect_context.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         with mock.patch.object(sys, "argv", ["inspect_context.py"]):
             with self.assertRaisesRegex(SystemExit, "usage"):
-                module.main()
+                inspect_context.main()
 
 
 if __name__ == "__main__":

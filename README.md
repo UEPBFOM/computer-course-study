@@ -38,6 +38,7 @@ Subtitle terminology is also per course: set `translation.glossary` to a bundled
 
 ```bash
 cd <workspace>
+python <skill>/scripts/study_course.py --profile <course> --lecture lec15 --segment 15.1=<url> --prepare-only
 python <skill>/scripts/inspect_context.py <course> frames 15
 python <skill>/scripts/publish_course.py <course> 15
 python <skill>/scripts/publish_course.py <course> 15 --vault <copy-of-vault> --republish
