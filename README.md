@@ -1,5 +1,8 @@
 # computer-course-study
 
+[![CI](https://github.com/UEPBFOM/computer-course-study/actions/workflows/ci.yml/badge.svg)](https://github.com/UEPBFOM/computer-course-study/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A Codex skill that turns computer-science lecture videos into evidence-linked Chinese study packages: a coherent "lecture-replacement" article, outline notes, active-recall questions, original/Chinese/bilingual subtitles, sampled key frames, and an Obsidian vault where concepts accumulate across lectures.
 
 The agent-facing instructions are in [SKILL.md](SKILL.md); detailed contracts live in [references/](references/).

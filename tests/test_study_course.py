@@ -506,6 +506,132 @@ class ProviderAndPublishingTests(unittest.TestCase):
             self.assertEqual(result["article_markdown"], article)
             self.assertEqual((root / "lecture-article.md").read_text(encoding="utf-8").strip(), article)
 
+    def test_metadata_cache_survives_article_failure(self):
+        events = [
+            {"segment": "02.1", "local_start": 0, "local_end": 5, "text": "a"},
+            {"segment": "02.2", "local_start": 0, "local_end": 5, "text": "b"},
+        ]
+        chunks = MODULE.chunk_events(events, target_chars=1000, overlap_chars=0)
+        manifest = {
+            "videos": [
+                {"segment": "02.1", "duration_seconds": 10, "url": "https://example.test/1"},
+                {"segment": "02.2", "duration_seconds": 10, "url": "https://example.test/2"},
+            ]
+        }
+        article = (
+            ("# 标题\n\n" + "正文" * 1300)
+            + " [02.1 00:00:01](https://example.test/1?t=1s)"
+            + " [02.2 00:00:01](https://example.test/2?t=1s)"
+        )
+        concepts = [
+            {
+                "id": f"c{index}",
+                "term": f"Concept {index}",
+                "brief_definition": "definition",
+                "prerequisite_ids": [],
+                "evidence": [{"segment": "02.1", "seconds": 1}],
+            }
+            for index in range(5)
+        ]
+        metadata_only = {
+            "title": "Lecture",
+            "thirty_second_review": ["review"],
+            "learning_objectives": ["objective"],
+            "course_map": ["map"],
+            "timeline": [],
+            "concepts": concepts,
+            "arguments": [],
+            "misconceptions": [],
+            "memory_anchors": [],
+            "recall_questions": [],
+            "transfer_questions": [],
+            "omitted_ledger": [],
+        }
+        extraction = {"coverage": [], "teaching_sequences": [], "concepts": [], "misconceptions": [], "omitted_or_low_value": []}
+        args = argparse.Namespace(
+            base_url="https://relay.test/v1",
+            api_key_env="TEST_COURSE_KEY",
+            analysis_model="test-model",
+            analysis_workers=1,
+            analysis_timeout=30,
+            refresh_analysis=False,
+            overwrite_analysis=False,
+            course="Course",
+            lecture="lec02",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "analysis-input.md").write_text("\n".join(MODULE.event_text(item) for item in events), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TEST_COURSE_KEY": "secret"}):
+                with (
+                    mock.patch.object(
+                        MODULE,
+                        "complete_json",
+                        side_effect=[(extraction, {"total_tokens": 10}), (metadata_only, {"total_tokens": 20})],
+                    ),
+                    mock.patch.object(
+                        MODULE,
+                        "complete_text",
+                        side_effect=MODULE.ResponseTruncatedError("truncated"),
+                    ),
+                ):
+                    with self.assertRaises(MODULE.ResponseTruncatedError):
+                        MODULE.analyze_course(args, root, chunks, manifest)
+                with (
+                    mock.patch.object(
+                        MODULE,
+                        "complete_json",
+                        side_effect=AssertionError("metadata cache should have been reused"),
+                    ) as json_retry,
+                    mock.patch.object(
+                        MODULE,
+                        "complete_text",
+                        return_value=(article, {"total_tokens": 30}),
+                    ) as text_retry,
+                ):
+                    result, _ = MODULE.analyze_course(args, root, chunks, manifest)
+            json_retry.assert_not_called()
+            self.assertEqual(text_retry.call_count, 1)
+            self.assertEqual(result["article_markdown"], article)
+
+    def test_complete_text_retries_with_max_completion_tokens_on_400(self):
+        import io
+        import urllib.error
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode("utf-8")
+
+        captured = []
+
+        def fake_urlopen(request, timeout=0):
+            body = json.loads(request.data.decode("utf-8"))
+            captured.append(body)
+            if "max_tokens" in body:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error": {"message": "Use max_completion_tokens instead of max_tokens"}}'),
+                )
+            return FakeResponse()
+
+        with mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=fake_urlopen):
+            text, _ = MODULE.complete_text(
+                "https://relay.test/v1", "k", "gpt-5", "sys", "usr", timeout=10, max_tokens=4096
+            )
+        self.assertEqual(text, "ok")
+        self.assertEqual(len(captured), 2)
+        self.assertIn("max_tokens", captured[0])
+        self.assertEqual(captured[1]["max_completion_tokens"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

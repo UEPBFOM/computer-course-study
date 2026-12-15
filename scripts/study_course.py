@@ -665,6 +665,32 @@ def strip_markdown_fence(text: str) -> str:
     return match.group(1).strip() if match else stripped
 
 
+def _build_chat_request(
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int | None = None,
+    token_param: str = "max_tokens",
+) -> urllib.request.Request:
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if max_tokens is not None:
+        body[token_param] = max_tokens
+    return urllib.request.Request(
+        chat_completions_endpoint(base_url),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+
+
 def complete_text(
     base_url: str,
     api_key: str,
@@ -674,21 +700,9 @@ def complete_text(
     timeout: int = 240,
     max_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
-    request = urllib.request.Request(
-        chat_completions_endpoint(base_url),
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
+    token_param = "max_tokens"
+    switched_token_param = False
+    request = _build_chat_request(base_url, api_key, model, system_prompt, user_prompt, max_tokens, token_param)
     last_error: Exception | None = None
     for attempt in range(3):
         try:
@@ -710,6 +724,23 @@ def complete_text(
         except ResponseTruncatedError:
             raise
         except urllib.error.HTTPError as exc:
+            error_body = ""
+            try:
+                error_body = exc.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            if (
+                exc.code == 400
+                and max_tokens is not None
+                and not switched_token_param
+                and "max_completion_tokens" in error_body
+            ):
+                switched_token_param = True
+                token_param = "max_completion_tokens"
+                request = _build_chat_request(
+                    base_url, api_key, model, system_prompt, user_prompt, max_tokens, token_param
+                )
+                continue
             if 400 <= exc.code < 500 and exc.code != 429:
                 raise RuntimeError(f"OpenAI-compatible request failed with HTTP {exc.code}: {exc}") from exc
             last_error = exc
@@ -1133,20 +1164,35 @@ def analyze_course(
         }
     )
     cache_path = combined_dir / "analysis" / f"synthesis-{signature[:16]}.json"
+    meta_cache_path = combined_dir / "analysis" / f"metadata-{signature[:16]}.json"
     if cache_path.exists() and not args.refresh_analysis:
         cached = read_json(cache_path)
         result = cached["result"]
     else:
         max_tokens = getattr(args, "analysis_max_tokens", None)
-        result, meta_usage = complete_json(
-            args.base_url,
-            api_key,
-            args.analysis_model,
-            "You synthesize rigorous Chinese computer-science course study metadata. Output valid JSON only.",
-            prompt,
-            args.analysis_timeout,
-            max_tokens=max_tokens,
-        )
+        if meta_cache_path.exists() and not args.refresh_analysis:
+            meta_cached = read_json(meta_cache_path)
+            result = meta_cached["result"]
+            meta_usage = meta_cached.get("usage") or {}
+        else:
+            result, meta_usage = complete_json(
+                args.base_url,
+                api_key,
+                args.analysis_model,
+                "You synthesize rigorous Chinese computer-science course study metadata. Output valid JSON only.",
+                prompt,
+                args.analysis_timeout,
+                max_tokens=max_tokens,
+            )
+            meta_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_cache_path.write_text(
+                json.dumps(
+                    {"schema_version": 1, "signature": signature, "usage": meta_usage, "result": result},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         article_usage: dict[str, Any] = {}
         if not isinstance(result.get("article_markdown"), str) or not result["article_markdown"].strip():
             narrative_prompt = article_prompt(args, full_transcript, chunk_results, manifest, result)

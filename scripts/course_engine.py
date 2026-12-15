@@ -217,12 +217,34 @@ def load_specs(path):
     return validate_specs(data, str(path))
 
 
+_VAULT_MODULE = None
+
+
 def managed(existing, name, block):
-    start, end = f'<!-- {name}:start -->', f'<!-- {name}:end -->'
-    new = f'{start}\n{block.rstrip()}\n{end}'
-    if start in existing and end in existing:
-        return existing.split(start,1)[0]+new+existing.split(end,1)[1]
-    return existing.rstrip()+'\n\n'+new+'\n'
+    """Delegate to build_obsidian_vault.upsert_managed_block to keep one managed-block implementation."""
+    global _VAULT_MODULE
+    if _VAULT_MODULE is None:
+        _VAULT_MODULE = load('course_engine_vault_helper', SCRIPTS/'build_obsidian_vault.py')
+    return _VAULT_MODULE.upsert_managed_block(existing, name, block)
+
+
+def parse_corrections(raw, source='<corrections>'):
+    """Parse caption-corrections mapping, skipping '_' comment keys and validating 'segment|start' keys."""
+    require(isinstance(raw, dict), f'{source}: corrections must be a JSON object')
+    parsed = {}
+    for key, value in raw.items():
+        if str(key).startswith('_'):
+            continue
+        require(isinstance(key, str) and '|' in key,
+                f'{source}: correction key {key!r} must have the form "segment|start_seconds"')
+        seg, raw_start = key.split('|', 1)
+        try:
+            start = float(raw_start)
+        except ValueError as exc:
+            raise PublicationError(f'{source}: correction key {key!r} has non-numeric start time') from exc
+        require(isinstance(value, str), f'{source}: correction value for {key!r} must be a string')
+        parsed[(seg, start)] = value
+    return parsed
 
 
 class Publisher:
@@ -243,7 +265,9 @@ class Publisher:
         self.PIPE = load(f'session_pipeline_{tag}', profile['skill_scripts']/'study_course.py')
         self.OBS = load(f'session_vault_{tag}', profile['skill_scripts']/'build_obsidian_vault.py')
         self.SPECS = load_specs(profile['folder']/self.batch['specs'])
-        self.CORRECTIONS = read_json(profile['folder']/self.batch['corrections'])
+        corrections_path = profile['folder']/self.batch['corrections']
+        self.CORRECTIONS = read_json(corrections_path)
+        self._PARSED_CORRECTIONS = parse_corrections(self.CORRECTIONS, str(corrections_path))
 
     def lecture_id(self, num):
         return self.profile['lecture_id'].format(num=num)
@@ -260,7 +284,7 @@ class Publisher:
             payload = read_json(path)
             for cue in payload['cues']:
                 # JSON original start values can be integral; compare numerically.
-                match = next((v for k,v in self.CORRECTIONS.items() if k.split('|')[0]==seg and float(k.split('|')[1])==float(cue['start'])), None)
+                match = self._PARSED_CORRECTIONS.get((seg, float(cue['start'])))
                 if match is not None:
                     cue.setdefault('machine_translation_original',cue['translation'])
                     cue['translation'] = match
@@ -431,7 +455,7 @@ class Publisher:
             course=self.course,lecture=lecture,title=spec['title'],segments=len(segments),
             duration_seconds=sum(v['duration_seconds'] for v in videos.values()),
             article_source_characters=len((analysis/'article-source.md').read_text(encoding='utf-8')),
-            article_source_han_characters=len(re.findall(r'[一-鿿]',(analysis/'article-source.md').read_text(encoding='utf-8'))),
+            article_source_han_characters=len(re.findall(r'[\u4e00-\u9fff]',(analysis/'article-source.md').read_text(encoding='utf-8'))),
             article_characters=len(article),article_images=len(spec['figures']),sampled_frames=len(frames),
             inspected_frames=list(spec['figures']),concept_count=len(result['concepts']),
             coverage_intervals=len(coverage),subtitle_translation=self.profile['translation']['report_label'],

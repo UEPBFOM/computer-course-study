@@ -164,6 +164,14 @@ class SpecsLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ENGINE.PublicationError, "evidence must be a non-empty list"):
             ENGINE.validate_specs(data, "bad.json")
 
+    def test_parse_corrections_skips_comments_and_validates_keys(self):
+        parsed = ENGINE.parse_corrections({"_comment": "notes", "02.1|12": "已校对"}, "c.json")
+        self.assertEqual(parsed, {("02.1", 12.0): "已校对"})
+        with self.assertRaisesRegex(ENGINE.PublicationError, "segment\\|start_seconds"):
+            ENGINE.parse_corrections({"bad-key": "text"}, "c.json")
+        with self.assertRaisesRegex(ENGINE.PublicationError, "non-numeric start time"):
+            ENGINE.parse_corrections({"02.1|abc": "text"}, "c.json")
+
 
 class InspectContextTests(unittest.TestCase):
     def test_usage_message_without_arguments(self):
