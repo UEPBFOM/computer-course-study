@@ -26,9 +26,9 @@ from typing import Any, Iterable
 SCHEMA_VERSION = 1
 PIPELINE_VERSION = "2026-09-02.1"
 CHUNK_PROMPT_VERSION = "teaching-sequence-v1"
-SYNTHESIS_PROMPT_VERSION = "lecture-replacement-v1"
+SYNTHESIS_PROMPT_VERSION = "lecture-replacement-v2"
 SEGMENT_LABEL_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3})?$")
-TITLE_SEGMENT_RE = re.compile(r"\bLecture\s+(\d{1,3}\.\d{1,3})\b", re.I)
+TITLE_SEGMENT_RE = re.compile(r"\b(?:Lecture|Lec)\s*(\d{1,3}(?:\.\d{1,3})?)\b", re.I)
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
 
 
@@ -103,9 +103,12 @@ def parse_package_specs(values: Iterable[str]) -> dict[str, Path]:
     return result
 
 
-def segment_label_from_title(title: str) -> str | None:
-    match = TITLE_SEGMENT_RE.search(title)
-    return normalize_segment_label(match.group(1)) if match else None
+def segment_label_from_title(title: str, pattern: re.Pattern[str] | None = None) -> str | None:
+    match = (pattern or TITLE_SEGMENT_RE).search(title)
+    if not match:
+        return None
+    raw = match.group(1) if match.lastindex else match.group(0)
+    return normalize_segment_label(raw)
 
 
 def discover_playlist_segments(
@@ -113,11 +116,13 @@ def discover_playlist_segments(
     lecture: str,
     proxy: str | None = None,
     cookies_from_browser: str | None = None,
+    title_pattern: str | None = None,
 ) -> list[SegmentSpec]:
     try:
         import yt_dlp
     except ImportError as exc:
         raise RuntimeError("yt-dlp is missing; run scripts/setup.ps1") from exc
+    compiled_pattern = re.compile(title_pattern, re.I) if title_pattern else TITLE_SEGMENT_RE
     major = normalize_segment_label(lecture).split(".", 1)[0]
     options: dict[str, Any] = {
         "quiet": True,
@@ -136,7 +141,7 @@ def discover_playlist_segments(
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        label = segment_label_from_title(str(entry.get("title") or ""))
+        label = segment_label_from_title(str(entry.get("title") or ""), compiled_pattern)
         if not label or label.split(".", 1)[0] != major:
             continue
         source = entry.get("webpage_url") or entry.get("url")
@@ -323,6 +328,7 @@ def translate_packages(
 ) -> dict[str, list[dict[str, Any]]]:
     plans: list[tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str]] = []
     model_key = "en-zh" if args.translation_provider == "argos" else args.translation_model
+    glossary = TRANSLATE.load_glossary(getattr(args, "glossary", None))
     total_missing = 0
     for spec, package, manifest in resolved:
         transcript = read_json(package / "transcript.json")
@@ -363,6 +369,7 @@ def translate_packages(
             translator,
             translation_base_url,
             api_key,
+            glossary,
         )
         return spec, package, manifest, cues, prefix, translated_count
 
@@ -648,26 +655,37 @@ def extract_json_object(value: str) -> dict[str, Any]:
     return parsed
 
 
-def complete_json(
+class ResponseTruncatedError(RuntimeError):
+    """Raised when the provider stops with finish_reason='length' so callers do not blindly burn retries."""
+
+
+def strip_markdown_fence(text: str) -> str:
+    stripped = text.strip()
+    match = re.fullmatch(r"```(?:markdown|md)?\s*\n([\s\S]*?)\n```", stripped, re.I)
+    return match.group(1).strip() if match else stripped
+
+
+def complete_text(
     base_url: str,
     api_key: str,
     model: str,
     system_prompt: str,
     user_prompt: str,
     timeout: int = 240,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+    max_tokens: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     request = urllib.request.Request(
         chat_completions_endpoint(base_url),
-        data=json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            ensure_ascii=False,
-        ).encode("utf-8"),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
@@ -679,15 +697,50 @@ def complete_json(
             choices = payload.get("choices") or []
             if not choices:
                 raise RuntimeError("Provider returned no choices")
-            content = content_text(choices[0].get("message", {}).get("content"))
+            choice = choices[0]
+            content = content_text(choice.get("message", {}).get("content"))
+            if choice.get("finish_reason") == "length":
+                raise ResponseTruncatedError(
+                    "Provider response was truncated (finish_reason=length); "
+                    "pass a larger --analysis-max-tokens or use --fast-analysis"
+                )
             if not content.strip():
                 raise RuntimeError("Provider returned an empty message")
-            return extract_json_object(content), payload.get("usage") or {}
+            return content, payload.get("usage") or {}
+        except ResponseTruncatedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise RuntimeError(f"OpenAI-compatible request failed with HTTP {exc.code}: {exc}") from exc
+            last_error = exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
             last_error = exc
-            if attempt < 2:
-                time.sleep(2**attempt)
+        if attempt < 2:
+            time.sleep(2**attempt)
     raise RuntimeError(f"OpenAI-compatible request failed after 3 attempts: {last_error}")
+
+
+def complete_json(
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int = 240,
+    max_tokens: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    last_error: Exception | None = None
+    for attempt in range(2):
+        content, usage = complete_text(
+            base_url, api_key, model, system_prompt, user_prompt, timeout=timeout, max_tokens=max_tokens
+        )
+        try:
+            return extract_json_object(content), usage
+        except (json.JSONDecodeError, RuntimeError) as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(1)
+    raise RuntimeError(f"Provider did not return a valid JSON object after 2 attempts: {last_error}")
 
 
 def chunk_prompt(chunk: dict[str, Any]) -> str:
@@ -760,6 +813,7 @@ def analyze_chunks(
             "You are a rigorous computer-science course analyst. Output valid JSON only.",
             prompt,
             args.analysis_timeout,
+            max_tokens=getattr(args, "analysis_max_tokens", None),
         )
         payload = {"schema_version": 1, "signature": signature, "usage": usage, "result": result}
         cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -777,7 +831,6 @@ def synthesis_prompt(
 ) -> str:
     schema = {
         "title": "article title",
-        "article_markdown": "complete narrative Chinese technical article with citations",
         "thirty_second_review": ["dense point"],
         "learning_objectives": ["objective"],
         "course_map": ["prerequisite -> mechanism -> consequence"],
@@ -814,15 +867,54 @@ def synthesis_prompt(
         else "COMPLETE ORIGINAL TRANSCRIPT (authoritative evidence; read it in full):\n" + full_transcript
     )
     return (
-        f"Create the primary lecture-replacement artifact for {args.course} {args.lecture}. The learner wants to "
-        "recover about 90% of durable technical knowledge by reading. Write a coherent Chinese engineering article, "
-        "not a transcript dump, outline, glossary, or timestamp tour. Reconstruct each teaching sequence as motivation "
-        "-> first example -> generalization -> harder case/limit -> conclusion -> transition. Explain mechanisms from a "
-        "computer-systems perspective, use appropriate abstraction and small examples, and retain important English "
-        "terms. Every statement attributed to the course needs a segment-local timestamp link. Mark model-created "
-        "clarification as '补充解释' and uncertain connection as '辅助推断'. Cover every video segment. "
-        "Use exact evidence syntax such as [02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). Return only one "
-        f"JSON object matching this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
+        f"Synthesize the structured study metadata for {args.course} {args.lecture} (the long narrative Markdown "
+        "article will be generated in a separate step, so do NOT include article_markdown in this JSON). "
+        "Cover every video segment, preserve causal links between concepts, retain important English terms, and use "
+        "exact segment-local evidence timestamps such as [02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). "
+        f"Return only one JSON object matching this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
+        f"SOURCE MANIFEST:\n{json.dumps(manifest, ensure_ascii=False)}\n\n"
+        f"STRUCTURED CHUNK EXTRACTIONS:\n{json.dumps(extracted, ensure_ascii=False)}\n\n"
+        + source_evidence
+    )
+
+
+def article_prompt(
+    args: argparse.Namespace,
+    full_transcript: str,
+    chunk_results: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    metadata: dict[str, Any],
+) -> str:
+    extracted = [item["result"] for item in chunk_results]
+    fast_mode = bool(getattr(args, "fast_analysis", False))
+    source_evidence = (
+        "FAST MODE: use the validated structured chunk extractions and metadata below as the authoritative evidence index. "
+        "Do not invent claims or timestamps."
+        if fast_mode
+        else "COMPLETE ORIGINAL TRANSCRIPT (authoritative evidence; read it in full):\n" + full_transcript
+    )
+    outline = {
+        "title": metadata.get("title"),
+        "learning_objectives": metadata.get("learning_objectives", []),
+        "course_map": metadata.get("course_map", []),
+        "timeline": metadata.get("timeline", []),
+        "concepts": [
+            {"id": c.get("id"), "term": c.get("term"), "brief_definition": c.get("brief_definition")}
+            for c in metadata.get("concepts", [])
+            if isinstance(c, dict)
+        ],
+    }
+    return (
+        f"Write the primary lecture-replacement article for {args.course} {args.lecture} in plain Simplified Chinese "
+        "Markdown (output Markdown directly, NOT JSON and NOT wrapped in a code fence). The learner wants to recover "
+        "about 90% of durable technical knowledge by reading. Write a coherent engineering article, not a transcript "
+        "dump, outline, glossary, or timestamp tour. Reconstruct each teaching sequence as motivation -> first example "
+        "-> generalization -> harder case/limit -> conclusion -> transition. Explain mechanisms from a computer-systems "
+        "perspective, use appropriate abstraction and small examples, and retain important English terms. Every "
+        "statement attributed to the course needs a segment-local timestamp link such as "
+        "[02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). Mark model-created clarification as '补充解释' "
+        "and uncertain connection as '辅助推断'. Cover every video segment.\n\n"
+        f"APPROVED METADATA & CONCEPT LIST:\n{json.dumps(outline, ensure_ascii=False)}\n\n"
         f"SOURCE MANIFEST:\n{json.dumps(manifest, ensure_ascii=False)}\n\n"
         f"STRUCTURED CHUNK EXTRACTIONS:\n{json.dumps(extracted, ensure_ascii=False)}\n\n"
         + source_evidence
@@ -1045,14 +1137,30 @@ def analyze_course(
         cached = read_json(cache_path)
         result = cached["result"]
     else:
-        result, usage = complete_json(
+        max_tokens = getattr(args, "analysis_max_tokens", None)
+        result, meta_usage = complete_json(
             args.base_url,
             api_key,
             args.analysis_model,
-            "You write rigorous Chinese computer-science lecture-replacement articles. Output valid JSON only.",
+            "You synthesize rigorous Chinese computer-science course study metadata. Output valid JSON only.",
             prompt,
             args.analysis_timeout,
+            max_tokens=max_tokens,
         )
+        article_usage: dict[str, Any] = {}
+        if not isinstance(result.get("article_markdown"), str) or not result["article_markdown"].strip():
+            narrative_prompt = article_prompt(args, full_transcript, chunk_results, manifest, result)
+            article_raw, article_usage = complete_text(
+                args.base_url,
+                api_key,
+                args.analysis_model,
+                "You write rigorous Chinese computer-science lecture-replacement articles in plain Markdown.",
+                narrative_prompt,
+                args.analysis_timeout,
+                max_tokens=max_tokens,
+            )
+            result = {**result, "article_markdown": strip_markdown_fence(article_raw)}
+        usage = {"metadata": meta_usage, "article": article_usage} if article_usage else meta_usage
         cached = {"schema_version": 1, "signature": signature, "usage": usage, "result": result}
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1110,7 +1218,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--segment", action="append", default=[], metavar="LABEL=URL")
     parser.add_argument("--segment-package", action="append", default=[], metavar="LABEL=PATH")
     parser.add_argument("--playlist", help="Playlist URL; matching numbered lecture snippets are discovered")
-    parser.add_argument("--course", default="CS61C")
+    parser.add_argument(
+        "--playlist-pattern",
+        help="Optional regex whose first capture group extracts the lecture/segment number from playlist titles",
+    )
+    parser.add_argument("--course", default="course")
     parser.add_argument("--lecture", default="lec01")
     parser.add_argument("--output-root", type=Path, default=Path("course-study"))
     parser.add_argument("--combined-dir", type=Path)
@@ -1133,6 +1245,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--translation-base-url", help="Optional translation-only OpenAI-compatible base URL")
     parser.add_argument("--translation-api-key-env", help="Optional translation-only API key environment variable")
     parser.add_argument("--install-argos-model", action="store_true")
+    parser.add_argument(
+        "--glossary",
+        help="Course terminology JSON, or a bundled name such as computer-architecture "
+        "(see translation.glossary in the course profile); default: none",
+    )
     parser.add_argument("--target-seconds", type=float, default=9.0)
     parser.add_argument("--max-seconds", type=float, default=12.0)
     parser.add_argument("--base-url", help="OpenAI-compatible base URL, including /v1 when required")
@@ -1140,6 +1257,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--analysis-model", default="gpt-5")
     parser.add_argument("--analysis-workers", type=int, default=4)
     parser.add_argument("--analysis-timeout", type=int, default=240)
+    parser.add_argument(
+        "--analysis-max-tokens",
+        type=int,
+        help="Optional max_tokens cap passed to the OpenAI-compatible analysis endpoint",
+    )
     parser.add_argument("--chunk-chars", type=int, default=24000)
     parser.add_argument("--overlap-chars", type=int, default=1800)
     parser.add_argument(
@@ -1161,6 +1283,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     args.output_root = args.output_root.expanduser().resolve()
+    try:
+        TRANSLATE.load_glossary(args.glossary)
+    except ValueError as exc:
+        parser.error(str(exc))
     state: PipelineState | None = None
     if args.proxy:
         os.environ["HTTP_PROXY"] = args.proxy
@@ -1170,7 +1296,11 @@ def main(argv: list[str] | None = None) -> int:
         packages = parse_package_specs(args.segment_package)
         if args.playlist:
             discovered = discover_playlist_segments(
-                args.playlist, args.lecture, args.proxy, args.cookies_from_browser
+                args.playlist,
+                args.lecture,
+                args.proxy,
+                args.cookies_from_browser,
+                args.playlist_pattern,
             )
             by_label = {item.label: item for item in [*discovered, *specs]}
             specs = sorted(by_label.values(), key=lambda item: tuple(int(part) for part in item.label.split(".")))
@@ -1228,6 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.lecture,
                     None,
                     overwrite_article=args.overwrite_analysis,
+                    tag_prefix=builder.derive_tag_prefix(args.course),
                 )
                 if exit_code:
                     raise RuntimeError(f"Vault synchronization failed with exit code {exit_code}")

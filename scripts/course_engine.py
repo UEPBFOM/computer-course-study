@@ -85,9 +85,136 @@ def load_profile(course, vault=None, workspace=None, profiles=None):
     return profile
 
 
+class PublicationError(RuntimeError):
+    """A profile, spec or prepared package failed a publication check."""
+
+
+def require(condition, message):
+    """Explicit check that, unlike assert, survives `python -O`."""
+    if not condition:
+        raise PublicationError(message)
+
+
+def segment_minor(segment):
+    """'02.3' -> '3'; a lecture published as one video ('02') counts as clip 1."""
+    return segment.split('.', 1)[1] if '.' in segment else '1'
+
+
+def subtitle_prefix(lecture, segment):
+    return f'{lecture}-{segment_minor(segment)}'
+
+
+def timestamp_url(url, seconds):
+    separator = '&' if '?' in url else '?'
+    return f'{url}{separator}t={int(seconds)}s'
+
+
+CITATION_RE = re.compile(r'\[(\d{1,3}(?:\.\d+)?) (\d{2}):(\d{2}):(\d{2})\](?!\()')
+
+
 def stamp(seconds):
     n = int(round(seconds))
     return f'{n//3600:02d}:{n//60%60:02d}:{n%60:02d}'
+
+
+SPEC_STRING_LIST_FIELDS = (
+    'review', 'objectives', 'map', 'arguments', 'misconceptions', 'anchors', 'transfer'
+)
+SPEC_REQUIRED_FIELDS = (
+    'title', *SPEC_STRING_LIST_FIELDS, 'chapters', 'omissions', 'questions', 'concepts', 'figures'
+)
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_specs(data, source='<specs>'):
+    """Validate and normalize a batch specs mapping loaded from JSON (converts figure keys to int)."""
+    require(isinstance(data, dict), f'{source}: top-level specs value must be a JSON object')
+    normalized = {}
+    for lecture_num, raw in data.items():
+        if str(lecture_num).startswith('_'):
+            continue
+        loc = f'{source}[{lecture_num!r}]'
+        require(isinstance(raw, dict), f'{loc}: lecture spec must be a JSON object')
+        missing = [field for field in SPEC_REQUIRED_FIELDS if field not in raw]
+        require(not missing, f'{loc}: missing required field(s): {", ".join(missing)}')
+        require(isinstance(raw['title'], str) and raw['title'].strip(), f'{loc}.title must be a non-empty string')
+        for field in SPEC_STRING_LIST_FIELDS:
+            items = raw[field]
+            require(isinstance(items, list) and all(isinstance(x, str) for x in items),
+                    f'{loc}.{field} must be a list of strings')
+        chapters = raw['chapters']
+        require(isinstance(chapters, list), f'{loc}.chapters must be a list')
+        for idx, item in enumerate(chapters):
+            require(isinstance(item, (list, tuple)) and len(item) == 4
+                    and isinstance(item[0], str) and _is_number(item[1])
+                    and isinstance(item[2], str) and isinstance(item[3], str),
+                    f'{loc}.chapters[{idx}] must be [segment, start_seconds, role, kind]')
+        omissions = raw['omissions']
+        require(isinstance(omissions, list), f'{loc}.omissions must be a list')
+        for idx, item in enumerate(omissions):
+            require(isinstance(item, (list, tuple)) and len(item) == 3
+                    and isinstance(item[0], str) and _is_number(item[1]) and isinstance(item[2], str),
+                    f'{loc}.omissions[{idx}] must be [segment, seconds, reason]')
+        questions = raw['questions']
+        require(isinstance(questions, list), f'{loc}.questions must be a list')
+        for idx, item in enumerate(questions):
+            require(isinstance(item, (list, tuple)) and len(item) == 2
+                    and isinstance(item[0], str) and isinstance(item[1], str),
+                    f'{loc}.questions[{idx}] must be [question, answer]')
+        concepts = raw['concepts']
+        require(isinstance(concepts, list), f'{loc}.concepts must be a list')
+        for idx, concept in enumerate(concepts):
+            cloc = f'{loc}.concepts[{idx}]'
+            require(isinstance(concept, dict), f'{cloc} must be an object')
+            for key in ('term', 'id', 'brief_definition', 'mechanism', 'analogy', 'misconception'):
+                require(isinstance(concept.get(key), str) and concept[key].strip(),
+                        f'{cloc}.{key} must be a non-empty string')
+            ev = concept.get('evidence')
+            require(isinstance(ev, list) and len(ev) > 0, f'{cloc}.evidence must be a non-empty list')
+            for eidx, eitem in enumerate(ev):
+                require(isinstance(eitem, dict) and isinstance(eitem.get('segment'), str)
+                        and _is_number(eitem.get('seconds')),
+                        f'{cloc}.evidence[{eidx}] must have string segment and numeric seconds')
+            prereqs = concept.get('prerequisite_ids', [])
+            require(isinstance(prereqs, list) and all(isinstance(p, str) for p in prereqs),
+                    f'{cloc}.prerequisite_ids must be a list of strings')
+        figures_raw = raw['figures']
+        require(isinstance(figures_raw, dict), f'{loc}.figures must be an object keyed by frame index')
+        figures = {}
+        for fkey, fval in figures_raw.items():
+            try:
+                fidx = int(fkey)
+            except (TypeError, ValueError):
+                raise PublicationError(f'{loc}.figures key {fkey!r} must be a non-negative integer frame index')
+            require(fidx >= 0, f'{loc}.figures key {fkey!r} must be a non-negative integer frame index')
+            require(isinstance(fval, (list, tuple)) and len(fval) == 3 and all(isinstance(x, str) for x in fval),
+                    f'{loc}.figures[{fkey!r}] must be [title, visible, why]')
+            figures[fidx] = tuple(fval)
+        spec = copy.deepcopy(raw)
+        spec['figures'] = figures
+        for concept in spec['concepts']:
+            concept.setdefault('importance', 'core')
+            concept.setdefault('prerequisite_ids', [])
+            concept.setdefault('why_it_matters', concept['mechanism'])
+        normalized[str(lecture_num)] = spec
+    return normalized
+
+
+def load_specs(path):
+    """Load and validate a batch specs JSON file; reject executable Python spec files."""
+    path = Path(path)
+    require(path.suffix.lower() == '.json',
+            f'Specs must be a JSON file, got {path.name!r}; executing Python spec files is disabled for safety. '
+            'Convert SPECS to JSON and update batches.<batch>.specs in profile.json.')
+    require(path.is_file(), f'Specs file not found: {path}')
+    try:
+        data = read_json(path)
+    except json.JSONDecodeError as exc:
+        raise PublicationError(f'{path}: invalid JSON: {exc}') from exc
+    return validate_specs(data, str(path))
 
 
 def managed(existing, name, block):
@@ -115,12 +242,8 @@ class Publisher:
         tag = re.sub(r'\W', '_', f'{profile["id"]}_{batch}')
         self.PIPE = load(f'session_pipeline_{tag}', profile['skill_scripts']/'study_course.py')
         self.OBS = load(f'session_vault_{tag}', profile['skill_scripts']/'build_obsidian_vault.py')
-        self.OBS.TAG_PREFIX = profile['tag_prefix']
-        self.SPECS = load(f'session_specs_{tag}', profile['folder']/self.batch['specs']).SPECS
+        self.SPECS = load_specs(profile['folder']/self.batch['specs'])
         self.CORRECTIONS = read_json(profile['folder']/self.batch['corrections'])
-        self.original_concept = self.OBS.render_concept_note
-        self.OBS.render_concept_note = self.preserve_concept
-        self.OBS.write_indexes = self.preserve_indexes
 
     def lecture_id(self, num):
         return self.profile['lecture_id'].format(num=num)
@@ -132,7 +255,7 @@ class Publisher:
         result = {}
         for segment in segments:
             seg = segment['id']
-            prefix = f'{lecture}-{seg.split(".")[1]}'
+            prefix = subtitle_prefix(lecture, seg)
             path = source/'subtitles'/f'{prefix}-bilingual.json'
             payload = read_json(path)
             for cue in payload['cues']:
@@ -154,71 +277,17 @@ class Publisher:
         def replace(match):
             seg, hh, mm, ss = match.groups()
             seconds = int(hh)*3600+int(mm)*60+int(ss)
-            assert seg in videos and seconds <= videos[seg]['duration_seconds'], match.group(0)
-            return f'[{seg} {hh}:{mm}:{ss}]({videos[seg]["url"]}&t={seconds}s)'
-        return re.sub(r'\[(\d{2}\.\d+) (\d{2}):(\d{2}):(\d{2})\](?!\()', replace, text)
-
-    def preserve_concept(self, concept, by_id, used_by, lecture, source_url, existing='', lecture_artifact='notes'):
-        OBS, s = self.OBS, self.style['concept_increment']
-        generated = self.original_concept(concept, by_id, used_by, lecture, source_url, '', lecture_artifact)
-        if not existing:
-            return generated
-        occurrences = OBS.extract_occurrences(existing)
-        new_occ = OBS.extract_occurrences(generated)
-        occurrences = [line for line in occurrences if not line.startswith(f'- [[lectures/{lecture}/')]+new_occ
-        if OBS.OCCURRENCES_START in existing and OBS.OCCURRENCES_END in existing:
-            before, rest = existing.split(OBS.OCCURRENCES_START,1)
-            _, after = rest.split(OBS.OCCURRENCES_END,1)
-            existing = before+OBS.OCCURRENCES_START+'\n'+'\n'.join(occurrences)+'\n'+OBS.OCCURRENCES_END+after
-        else:
-            existing += s['occurrences_heading']+OBS.OCCURRENCES_START+'\n'+'\n'.join(occurrences)+'\n'+OBS.OCCURRENCES_END+'\n'
-        prereq = [OBS.concept_link(by_id[i]) for i in concept['prerequisite_ids']]
-        block = s['block'].format(
-            lecture=lecture, brief_definition=concept['brief_definition'], mechanism=concept['mechanism'],
-            analogy=concept['analogy'], misconception=concept['misconception'],
-            prerequisites=' · '.join(prereq) if prereq else s['no_prerequisites'],
-            evidence=' · '.join(OBS.concept_evidence_links(concept, source_url)))
-        return managed(existing, f'study-{lecture}', block)
+            require(seg in videos, f'Citation {match.group(0)} names unknown segment {seg}; known: {", ".join(videos)}')
+            require(seconds <= videos[seg]['duration_seconds'],
+                    f'Citation {match.group(0)} is past the end of {seg} ({videos[seg]["duration_seconds"]}s)')
+            return f'[{seg} {hh}:{mm}:{ss}]({timestamp_url(videos[seg]["url"], seconds)})'
+        return CITATION_RE.sub(replace, text)
 
     def index_entry(self, lecture):
         return self.style['index_entry'].format(lecture=lecture)
 
-    def preserve_indexes(self, vault, course, lecture, concepts, manifest):
-        OBS, s = self.OBS, self.style['indexes']
-        (vault/'indexes').mkdir(exist_ok=True)
-        entry = self.index_entry(lecture)
-        path = vault/'indexes'/'Lecture Index.md'
-        existing = path.read_text(encoding='utf-8') if path.exists() else s['lecture_index_header'].format(course=course)
-        path.write_text(managed(existing, f'study-{lecture}', entry), encoding='utf-8')
-        path = vault/'indexes'/'Concept Index.md'
-        existing = path.read_text(encoding='utf-8') if path.exists() else s['concept_index_header'].format(course=course)
-        for c in concepts:
-            target = OBS.concept_path(c['term'])
-            if f'[[{target}|' not in existing and f'[[{target}]]' not in existing:
-                existing += f'\n- {OBS.concept_link(c)}：{c["brief_definition"]}'
-        path.write_text(existing.rstrip()+'\n', encoding='utf-8')
-        path = vault/'00-Course-Map.md'
-        existing = path.read_text(encoding='utf-8') if path.exists() else s['course_map_header'].format(course=course)
-        title = self.SPECS[self.lecture_num(lecture)]['title']
-        block = s['course_map_block'].format(lecture=lecture, title=title)+entry+'\n\n'
-        block += self.batch['course_map_concept_separator'].join(OBS.concept_link(c) for c in concepts[:4])+'\n'
-        path.write_text(managed(existing, f'study-{lecture}', block), encoding='utf-8')
-        if self.batch.get('sort_index_blocks'):
-            self.sort_index_blocks(vault)
-
     def lecture_num(self, lecture):
         return next(n for n in self.batch['lectures'] if self.lecture_id(n)==lecture)
-
-    def sort_index_blocks(self, vault):
-        """Keep this batch's managed blocks in lecture order even when published out of order."""
-        ids = '|'.join(re.escape(n) for n in self.batch['lectures'])
-        pattern = r'<!-- study-lec('+ids+r'):start -->.*?<!-- study-lec\1:end -->'
-        for path in [vault/'00-Course-Map.md',vault/'indexes'/'Lecture Index.md']:
-            body = path.read_text(encoding='utf-8')
-            matches = list(re.finditer(pattern,body,re.S))
-            blocks = iter(sorted((m.group(0) for m in matches),key=lambda s:int(re.search(r'lec(\d+)',s)[1])))
-            body = re.sub(pattern,lambda m:next(blocks),body,flags=re.S)
-            path.write_text(body,encoding='utf-8')
 
     def figure_block(self, frame, descriptor, cues, lecture):
         s = self.style['figure']
@@ -227,16 +296,41 @@ class Publisher:
         selected = [(s['before'],max(0,idx-1)), (s['current'],idx), (s['after'],min(len(cues)-1,idx+1))]
         target = f'assets/frames/{frame["segment"]}/{Path(frame["path"]).name}'
         lines = [s['heading'].format(title=title), '', f'![{title}]({target})', '',
-                 s['source'].format(link=f'[{frame["segment"]} {stamp(frame["seconds"])}]({frame["url"]}&t={int(frame["seconds"])}s)'), '',
+                 s['source'].format(link=f'[{frame["segment"]} {stamp(frame["seconds"])}]({timestamp_url(frame["url"], frame["seconds"])})'), '',
                  s['visible'].format(text=visible), '', s['why'].format(text=why), '',
                  s['details_open'], '', s['details_note'], '']
         for label, i in selected:
             cue = cues[i]
-            assert cue.get('translation_review'), (frame['segment'],cue['start'])
+            require(cue.get('translation_review'),
+                    f'{lecture} figure cue {frame["segment"]}|{float(cue["start"])} has no reviewed translation; '
+                    'add it to the caption-corrections file (inspect_context.py <course> cues <lecture>)')
             lines += [f'**{label} {stamp(cue["start"])}–{stamp(cue["end"])}**', '',
                       s['original_line'].format(text=cue['text']), '>', s['translation_line'].format(text=cue['translation']), '']
         lines += ['</details>', '']
         return '\n'.join(lines)
+
+    @staticmethod
+    def chapter_coverage(lecture, chapters, videos):
+        """Turn spec chapters (segment, start, role, kind) into contiguous intervals covering every segment."""
+        coverage = []
+        for i,(seg,start,role,kind) in enumerate(chapters):
+            require(seg in videos, f'{lecture}: chapter {i} names unknown segment {seg}')
+            duration = videos[seg]['duration_seconds']
+            end = chapters[i+1][1] if i+1<len(chapters) and chapters[i+1][0]==seg else duration
+            require(0 <= start < end <= duration,
+                    f'{lecture}: chapter {i} ({seg} {start}s-{end}s) is empty, reversed or past {duration}s')
+            coverage.append(dict(segment=seg,seconds=start,start_seconds=start,end_seconds=end,
+                                 role=f'{stamp(start)}–{stamp(end)} {role}（{kind}）', category=kind))
+        for seg, video in videos.items():
+            rows = [c for c in coverage if c['segment']==seg]
+            require(rows, f'{lecture}: no chapter covers segment {seg}')
+            require(rows[0]['seconds']==0, f'{lecture}: first chapter of {seg} starts at {rows[0]["seconds"]}s, not 0')
+            require(rows[-1]['end_seconds']==video['duration_seconds'],
+                    f'{lecture}: chapters of {seg} stop before its end ({video["duration_seconds"]}s)')
+            gaps = [(a['end_seconds'],b['seconds']) for a,b in zip(rows,rows[1:]) if a['end_seconds']!=b['seconds']]
+            require(not gaps, f'{lecture}: chapters of {seg} are not contiguous (end/start pairs {gaps}); '
+                    'list each segment\'s chapters together and in time order')
+        return coverage
 
     def published(self, lecture):
         path = self.study_dir(lecture)/'pipeline-manifest.json'
@@ -262,7 +356,7 @@ class Publisher:
                 inference=style['figure']['inference_note'],
                 concept_ids=[c['id'] for c in spec['concepts'] if c['evidence'][0]['segment']==frame['segment']][:5])
             token = '{{figure:'+str(index)+'}}'
-            assert token in article, (lecture,index)
+            require(token in article, f'{lecture}: article-source.md has no {token} placeholder for spec figure {index}')
             article = article.replace(token,self.figure_block(frame,descriptor,cues[frame['segment']],lecture))
         # Copy sampled evidence assets, not new generated images.
         for f in frames:
@@ -272,17 +366,10 @@ class Publisher:
         concept_links = ' · '.join(OBS.concept_link(c) for c in spec['concepts'])
         navigation = style['navigation'].format(lecture=lecture, concepts=concept_links)
         article = self.source_citations(article.replace('{{navigation}}',navigation),videos)
-        assert '{{' not in article
-        coverage = []
-        for i,(seg,start,role,kind) in enumerate(spec['chapters']):
-            end = spec['chapters'][i+1][1] if i+1<len(spec['chapters']) and spec['chapters'][i+1][0]==seg else videos[seg]['duration_seconds']
-            assert 0 <= start < end <= videos[seg]['duration_seconds']
-            coverage.append(dict(segment=seg,seconds=start,start_seconds=start,end_seconds=end,
-                                 role=f'{stamp(start)}–{stamp(end)} {role}（{kind}）', category=kind))
-        for seg in videos:
-            rows = [c for c in coverage if c['segment']==seg]
-            assert rows[0]['seconds']==0 and rows[-1]['end_seconds']==videos[seg]['duration_seconds']
-            assert all(a['end_seconds']==b['seconds'] for a,b in zip(rows,rows[1:]))
+        if '{{' in article:
+            leftover = sorted(set(re.findall(r'\{\{[^}\n]{0,40}\}*', article)))
+            raise PublicationError(f'{lecture}: unreplaced placeholders in article: {", ".join(leftover)}')
+        coverage = self.chapter_coverage(lecture, spec['chapters'], videos)
         result = dict(article_markdown=article, thirty_second_review=spec['review'],learning_objectives=spec['objectives'],
                       course_map=spec['map'],timeline=coverage,concepts=spec['concepts'],
                       arguments=[self.source_citations(x,videos) for x in spec['arguments']],misconceptions=spec['misconceptions'],
@@ -290,7 +377,9 @@ class Publisher:
                       memory_anchors=spec['anchors'],recall_questions=[dict(question=q,answer=a) for q,a in spec['questions']],
                       transfer_questions=spec['transfer'])
         result = PIPE.normalize_synthesis(result,manifest)
-        assert len(result['concepts'])==len(spec['concepts']), 'Lost concept evidence'
+        require(len(result['concepts'])==len(spec['concepts']),
+                f'{lecture}: {len(spec["concepts"])-len(result["concepts"])} concept(s) lost during normalization '
+                '(check that every concept has evidence inside a known segment)')
         PIPE.validate_synthesis(result,list(videos),len((source/'analysis-input.md').read_text(encoding='utf-8')))
         fingerprint = hashlib.sha256((analysis/'article-source.md').read_bytes()).hexdigest()
         cache = dict(producer=self.profile['producer'],method=self.profile['analysis_method'],
@@ -316,16 +405,22 @@ class Publisher:
         sub = style['subtitle_page']
         subtitle_page = sub['header'].format(lecture=lecture)
         for seg in segments:
-            prefix=f'{lecture}-{seg["id"].split(".")[1]}'
+            prefix=subtitle_prefix(lecture, seg['id'])
             subtitle_page += sub['segment'].format(segment=seg['id'], url=seg['url'], duration=stamp(seg['duration_seconds']), prefix=prefix, lecture=lecture)
         (lecture_dir/f'{lecture}-subtitles.md').write_text(subtitle_page,encoding='utf-8')
-        graph_path=VAULT/'.obsidian'/'graph.json'
-        previous_graph=graph_path.read_bytes() if graph_path.exists() else None
-        try:
-            code=OBS.build_package(source,VAULT,self.course,lecture,analysis/'visual-descriptions.json',True)
-        finally:
-            if previous_graph is not None:
-                graph_path.write_bytes(previous_graph)
+        code = OBS.build_package(
+            source,
+            VAULT,
+            self.course,
+            lecture,
+            analysis/'visual-descriptions.json',
+            True,
+            tag_prefix=self.profile['tag_prefix'],
+            style=style,
+            lecture_title=spec['title'],
+            course_map_concept_separator=self.batch['course_map_concept_separator'],
+            sort_lectures=self.batch['lectures'] if self.batch.get('sort_index_blocks') else None,
+        )
         if code:
             raise RuntimeError(f'Vault link validation failed for {lecture}')
         # Portable source notes use the same evidence; add local visual-context artifact too.

@@ -1,8 +1,8 @@
 """Publish session-authored lectures for any course profile.
 
-    python <skill>/scripts/publish_course.py cs61c 11 12          # selected lectures
-    python <skill>/scripts/publish_course.py cs61c --batch lec11-14
-    python <skill>/scripts/publish_course.py cs61c 11 --vault D:/tmp/vault-copy --republish
+    python <skill>/scripts/publish_course.py <course> 11 12          # selected lectures
+    python <skill>/scripts/publish_course.py <course> --batch lec11-14
+    python <skill>/scripts/publish_course.py <course> 11 --vault D:/tmp/vault-copy --republish
 
 A lecture whose pipeline-manifest already says "publication: complete" is skipped
 unless --republish is given: republishing re-inserts generated managed blocks into
@@ -37,13 +37,19 @@ def main():
         parser.error('give lecture numbers or --batch')
     print(f'vault: {profile["vault"]}', file=sys.stderr)
     for batch, nums in groups.items():
-        publisher = engine.Publisher(profile, batch)
+        try:
+            publisher = engine.Publisher(profile, batch)
+        except engine.PublicationError as exc:
+            raise SystemExit(f'error loading batch {batch}: {exc}')
         for num in nums:
             lecture = publisher.lecture_id(num)
             if publisher.published(lecture) and not args.republish:
                 print(f'skip {lecture}: already published (pass --republish to rebuild)', file=sys.stderr)
                 continue
-            publisher.compile_one(num)
+            try:
+                publisher.compile_one(num)
+            except engine.PublicationError as exc:
+                raise SystemExit(f'error publishing {lecture}: {exc}')
 
 
 if __name__ == '__main__':

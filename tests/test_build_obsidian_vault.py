@@ -214,6 +214,100 @@ class ObsidianVaultTests(unittest.TestCase):
             visual = (vault / "lectures" / "lec02" / "lec02-visual-context.md").read_text(encoding="utf-8")
             self.assertIn("Segment 02.1", visual)
 
+    def test_default_tag_prefix_is_generic(self):
+        self.assertEqual(MODULE.TAG_PREFIX, "course")
+        self.assertEqual(MODULE.derive_tag_prefix("CS 186"), "cs-186")
+        self.assertEqual(MODULE.derive_tag_prefix("   "), "course")
+
+    def test_concept_update_preserves_hand_edits_with_managed_block(self):
+        concept = {
+            "id": "cache",
+            "term": "Cache",
+            "brief_definition": "Fast storage.",
+            "mechanism": "Exploits locality.",
+            "analogy": "Desk vs bookshelf.",
+            "misconception": "Not main memory.",
+            "evidence_seconds": [10],
+            "prerequisite_ids": [],
+        }
+        first = MODULE.render_concept_note(
+            concept, {"cache": concept}, {}, "lec01", "https://example.test/1", tag_prefix="demo"
+        )
+        self.assertIn("  - demo/concept", first)
+        edited = first + "\nMy custom reflection on cache misses.\n"
+        second = MODULE.render_concept_note(
+            {**concept, "brief_definition": "Updated in lec02.", "evidence_seconds": [20]},
+            {"cache": concept},
+            {},
+            "lec02",
+            "https://example.test/2",
+            edited,
+            tag_prefix="demo",
+        )
+        self.assertIn("My custom reflection on cache misses.", second)
+        self.assertIn("[[lectures/lec01/lec01-notes|lec01]]:", second)
+        self.assertIn("[[lectures/lec02/lec02-notes|lec02]]:", second)
+        self.assertIn("<!-- study-lec02:start -->", second)
+        self.assertIn("Updated in lec02.", second)
+
+    def test_styled_indexes_preserve_edits_and_sort_blocks(self):
+        style = {
+            "index_entry": "- [[lectures/{lecture}/{lecture}-notes|{lecture}]]",
+            "indexes": {
+                "lecture_index_header": "# {course} Lecture Index\n",
+                "concept_index_header": "# {course} Concept Index\n",
+                "course_map_header": "# {course} Course Map\n",
+                "course_map_block": "## {lecture}：{title}\n\n",
+            },
+        }
+        concept = {"id": "c1", "term": "C1", "brief_definition": "Def 1.", "prerequisite_ids": []}
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            (vault / "00-Course-Map.md").write_text("# DEMO Course Map\n\nCustom intro.\n", encoding="utf-8")
+            MODULE.write_indexes(
+                vault, "DEMO", "lec02", [concept], {}, style=style, lecture_title="Second", sort_lectures=["01", "02"]
+            )
+            MODULE.write_indexes(
+                vault, "DEMO", "lec01", [concept], {}, style=style, lecture_title="First", sort_lectures=["01", "02"]
+            )
+            course_map = (vault / "00-Course-Map.md").read_text(encoding="utf-8")
+            self.assertIn("Custom intro.", course_map)
+            self.assertLess(course_map.index("study-lec01:start"), course_map.index("study-lec02:start"))
+
+    def test_build_package_preserves_existing_graph_json_and_uses_tag_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "pkg"
+            vault = root / "vault"
+            (source / "subtitles").mkdir(parents=True)
+            (vault / ".obsidian").mkdir(parents=True)
+            custom_graph = '{"custom": true}'
+            (vault / ".obsidian" / "graph.json").write_text(custom_graph, encoding="utf-8")
+            (source / "manifest.json").write_text(
+                json.dumps({"video": {"url": "https://example.test/1"}, "visual_evidence": {"frames": []}}),
+                encoding="utf-8",
+            )
+            (source / "transcript.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+            (source / "transcript.md").write_text("# T", encoding="utf-8")
+            (source / "concepts.json").write_text(
+                json.dumps({"concepts": [{"id": "a", "term": "Alpha", "brief_definition": "A", "prerequisite_ids": []}]}),
+                encoding="utf-8",
+            )
+            (source / "course-notes.md").write_text("# Notes", encoding="utf-8")
+            (source / "review.md").write_text("# Review", encoding="utf-8")
+            for suffix in ("en.srt", "zh.srt", "bilingual.srt", "bilingual.md"):
+                (source / "subtitles" / f"lec01-{suffix}").write_text("sub", encoding="utf-8")
+            (source / "subtitles" / "lec01-bilingual.json").write_text(
+                json.dumps({"cues": [{"start": 0, "end": 1, "text": "Hi", "translation": "你好"}]}),
+                encoding="utf-8",
+            )
+            code = MODULE.build_package(source, vault, "CS 186", "lec01", tag_prefix="db186")
+            self.assertEqual(code, 0)
+            self.assertEqual((vault / ".obsidian" / "graph.json").read_text(encoding="utf-8"), custom_graph)
+            note = (vault / "concepts" / "Alpha.md").read_text(encoding="utf-8")
+            self.assertIn("  - db186/concept", note)
+            self.assertEqual(MODULE.TAG_PREFIX, "course")
+
 
 if __name__ == "__main__":
     unittest.main()

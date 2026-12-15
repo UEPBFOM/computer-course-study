@@ -2,6 +2,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -74,7 +75,17 @@ class SegmentParsingTests(unittest.TestCase):
             MODULE.segment_label_from_title("[CS61C] Lecture 02.4 - Two's Complement"),
             "02.4",
         )
+        self.assertEqual(MODULE.segment_label_from_title("Lec 5: Virtual Memory"), "05")
+        self.assertEqual(MODULE.segment_label_from_title("Lec03.2 - Pointers"), "03.2")
+        self.assertEqual(
+            MODULE.segment_label_from_title("Week 4 Part 2", re.compile(r"Week\s+(\d+)", re.I)),
+            "04",
+        )
         self.assertIsNone(MODULE.segment_label_from_title("Weekly Q&A"))
+
+    def test_default_course_is_generic(self):
+        args = MODULE.build_parser().parse_args([])
+        self.assertEqual(args.course, "course")
 
 
 class PreparationTests(unittest.TestCase):
@@ -387,6 +398,112 @@ class ProviderAndPublishingTests(unittest.TestCase):
             self.assertEqual(protected, [])
             self.assertIn("lecture-article.md", second_protected)
             self.assertEqual(first_result["concepts"], second_result["concepts"])
+            self.assertEqual((root / "lecture-article.md").read_text(encoding="utf-8").strip(), article)
+
+    def test_complete_text_fails_fast_on_truncation_and_passes_max_tokens(self):
+        class FakeResponse:
+            def __init__(self, payload: dict):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+        captured_bodies = []
+
+        def fake_urlopen(request, timeout=0):
+            captured_bodies.append(json.loads(request.data.decode("utf-8")))
+            return FakeResponse(
+                {"choices": [{"message": {"content": "partial..."}, "finish_reason": "length"}]}
+            )
+
+        with mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=fake_urlopen) as call:
+            with self.assertRaises(MODULE.ResponseTruncatedError):
+                MODULE.complete_text(
+                    "https://relay.test/v1", "k", "m", "sys", "usr", timeout=10, max_tokens=16384
+                )
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(captured_bodies[0]["max_tokens"], 16384)
+
+    def test_analyze_course_generates_plain_markdown_article_separately(self):
+        events = [
+            {"segment": "02.1", "local_start": 0, "local_end": 5, "text": "a"},
+            {"segment": "02.2", "local_start": 0, "local_end": 5, "text": "b"},
+        ]
+        chunks = MODULE.chunk_events(events, target_chars=1000, overlap_chars=0)
+        manifest = {
+            "videos": [
+                {"segment": "02.1", "duration_seconds": 10, "url": "https://example.test/1"},
+                {"segment": "02.2", "duration_seconds": 10, "url": "https://example.test/2"},
+            ]
+        }
+        article = (
+            ("# 讲义标题\n\n" + "正文" * 1300)
+            + " [02.1 00:00:01](https://example.test/1?t=1s)"
+            + " [02.2 00:00:01](https://example.test/2?t=1s)"
+        )
+        concepts = [
+            {
+                "id": f"c{index}",
+                "term": f"Concept {index}",
+                "brief_definition": "definition",
+                "prerequisite_ids": [],
+                "evidence": [{"segment": "02.1", "seconds": 1}],
+            }
+            for index in range(5)
+        ]
+        metadata_only = {
+            "title": "Lecture",
+            "thirty_second_review": ["review"],
+            "learning_objectives": ["objective"],
+            "course_map": ["map"],
+            "timeline": [],
+            "concepts": concepts,
+            "arguments": [],
+            "misconceptions": [],
+            "memory_anchors": [],
+            "recall_questions": [],
+            "transfer_questions": [],
+            "omitted_ledger": [],
+        }
+        extraction = {"coverage": [], "teaching_sequences": [], "concepts": [], "misconceptions": [], "omitted_or_low_value": []}
+        args = argparse.Namespace(
+            base_url="https://relay.test/v1",
+            api_key_env="TEST_COURSE_KEY",
+            analysis_model="test-model",
+            analysis_workers=1,
+            analysis_timeout=30,
+            analysis_max_tokens=16000,
+            refresh_analysis=False,
+            overwrite_analysis=False,
+            course="Course",
+            lecture="lec02",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "analysis-input.md").write_text("\n".join(MODULE.event_text(item) for item in events), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TEST_COURSE_KEY": "secret"}):
+                with (
+                    mock.patch.object(
+                        MODULE,
+                        "complete_json",
+                        side_effect=[(extraction, {"total_tokens": 10}), (metadata_only, {"total_tokens": 20})],
+                    ) as json_call,
+                    mock.patch.object(
+                        MODULE,
+                        "complete_text",
+                        return_value=(f"```markdown\n{article}\n```", {"total_tokens": 30}),
+                    ) as text_call,
+                ):
+                    result, _ = MODULE.analyze_course(args, root, chunks, manifest)
+            self.assertEqual(json_call.call_count, 2)
+            self.assertEqual(text_call.call_count, 1)
+            self.assertEqual(result["article_markdown"], article)
             self.assertEqual((root / "lecture-article.md").read_text(encoding="utf-8").strip(), article)
 
 

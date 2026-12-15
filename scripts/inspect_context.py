@@ -1,7 +1,7 @@
 """Read prepared source metadata and the cue windows around chosen figures (no network).
 
-    python <skill>/scripts/inspect_context.py cs61c frames 15 16
-    python <skill>/scripts/inspect_context.py cs61c cues 15 16
+    python <skill>/scripts/inspect_context.py <course> frames 15 16
+    python <skill>/scripts/inspect_context.py <course> cues 15 16
 
 `frames` lists every sampled frame index so a specs file can pick `figures`;
 `cues` prints the original text around each chosen figure, keyed exactly like the
@@ -16,6 +16,8 @@ import course_engine as engine
 
 
 def main():
+    if len(sys.argv) < 4 or sys.argv[2] not in ('frames', 'cues'):
+        raise SystemExit('usage: inspect_context.py <course> frames|cues <lecture> [<lecture> ...]')
     course, mode, *nums = sys.argv[1:]
     profile = engine.load_profile(course)
     for n in nums:
@@ -30,7 +32,7 @@ def main():
             selected = {}
             for i in P.SPECS[n]['figures']:
                 f = m['visual_evidence']['frames'][i];seg = f['segment']
-                cues = engine.read_json(src/'subtitles'/f'{lecture}-{seg.split(".")[1]}-bilingual.json')['cues']
+                cues = engine.read_json(src/'subtitles'/f'{engine.subtitle_prefix(lecture, seg)}-bilingual.json')['cues']
                 pos = P.OBS.choose_cue(cues,f['seconds'])
                 for j in [max(0,pos-1),pos,min(len(cues)-1,pos+1)]:
                     c = cues[j];selected[f'{seg}|{float(c["start"])}'] = c['text']
