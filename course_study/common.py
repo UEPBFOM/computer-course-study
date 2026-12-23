@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import urllib.request
@@ -83,6 +84,47 @@ def upsert_managed_block(existing: str, name: str, block: str) -> str:
     if start in existing and end in existing:
         return existing.split(start, 1)[0] + new + existing.split(end, 1)[1]
     return existing.rstrip() + "\n\n" + new + "\n"
+
+
+def text_sha256(path_or_text: Path | str) -> str:
+    """Compute a line-ending-normalized UTF-8 SHA-256 digest (identical on Windows CRLF and Unix LF)."""
+    if isinstance(path_or_text, Path):
+        text = path_or_text.read_text(encoding="utf-8-sig")
+    else:
+        text = path_or_text
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def write_managed_document(path: Path, content: str, block_name: str = "study-generated") -> None:
+    """Write a generated Markdown page inside a managed block so hand notes outside the block survive rebuilds.
+
+    Preserves leading YAML frontmatter above the managed block so Obsidian always parses frontmatter.
+    """
+    frontmatter = ""
+    body = content
+    if content.startswith("---\n"):
+        end_idx = content.find("\n---\n", 4)
+        if end_idx != -1:
+            split_at = end_idx + 5
+            frontmatter = content[:split_at]
+            body = content[split_at:].lstrip("\n")
+    start, end = f"<!-- {block_name}:start -->", f"<!-- {block_name}:end -->"
+    managed_block = f"{start}\n{body.rstrip()}\n{end}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        existing = path.read_text(encoding="utf-8")
+        if start in existing and end in existing:
+            prefix = existing.split(start, 1)[0]
+            suffix = existing.split(end, 1)[1]
+            if frontmatter and prefix.startswith("---\n"):
+                existing_fm_end = prefix.find("\n---\n", 4)
+                if existing_fm_end != -1:
+                    prefix = frontmatter + prefix[existing_fm_end + 5:]
+            path.write_text(prefix + managed_block + suffix, encoding="utf-8")
+            return
+    result = f"{frontmatter}\n{managed_block}\n" if frontmatter else f"{managed_block}\n"
+    path.write_text(result, encoding="utf-8")
 
 
 def build_url_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:

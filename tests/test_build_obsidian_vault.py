@@ -308,6 +308,45 @@ class ObsidianVaultTests(unittest.TestCase):
         self.assertNotIn("对应中文字幕", rendered)
         self.assertNotIn("中文原文字幕 / 中文原文字幕", rendered)
 
+    def test_rebuild_preserves_hand_notes_on_lecture_pages_and_keeps_frontmatter_top(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "pkg"
+            vault = root / "vault"
+            (source / "subtitles").mkdir(parents=True)
+            (source / "manifest.json").write_text(
+                json.dumps({"video": {"url": "https://example.test/1"}, "visual_evidence": {"frames": []}}),
+                encoding="utf-8",
+            )
+            (source / "transcript.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+            (source / "transcript.md").write_text("# T", encoding="utf-8")
+            (source / "concepts.json").write_text(
+                json.dumps({"concepts": [{"id": "a", "term": "Alpha", "brief_definition": "A", "prerequisite_ids": []}]}),
+                encoding="utf-8",
+            )
+            (source / "course-notes.md").write_text("# Notes v1", encoding="utf-8")
+            (source / "review.md").write_text("# Review v1", encoding="utf-8")
+            for suffix in ("en.srt", "zh.srt", "bilingual.srt", "bilingual.md"):
+                (source / "subtitles" / f"lec01-{suffix}").write_text("sub", encoding="utf-8")
+            (source / "subtitles" / "lec01-bilingual.json").write_text(
+                json.dumps({"cues": [{"start": 0, "end": 1, "text": "Hi", "translation": "你好"}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(MODULE.build_package(source, vault, "DEMO", "lec01"), 0)
+            notes_path = vault / "lectures" / "lec01" / "lec01-notes.md"
+            review_path = vault / "lectures" / "lec01" / "lec01-review.md"
+            notes_path.write_text(notes_path.read_text(encoding="utf-8") + "\n## 我的个人批注\n保留我！\n", encoding="utf-8")
+            review_path.write_text(review_path.read_text(encoding="utf-8") + "\n个人错题记录\n", encoding="utf-8")
+
+            (source / "course-notes.md").write_text("# Notes v2", encoding="utf-8")
+            self.assertEqual(MODULE.build_package(source, vault, "DEMO", "lec01"), 0)
+            updated_notes = notes_path.read_text(encoding="utf-8")
+            updated_review = review_path.read_text(encoding="utf-8")
+            self.assertTrue(updated_notes.startswith("---\n"))
+            self.assertIn("# Notes v2", updated_notes)
+            self.assertIn("保留我！", updated_notes)
+            self.assertIn("个人错题记录", updated_review)
+
 
 if __name__ == "__main__":
     unittest.main()

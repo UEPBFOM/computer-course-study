@@ -861,6 +861,88 @@ class ProviderAndPublishingTests(unittest.TestCase):
             MODULE.validate_synthesis({**valid_clock, "concepts": [{"id": "", "term": ""}]}, ["01"], 1000, study_mode="video")
         with self.assertRaisesRegex(RuntimeError, "thirty_second_review"):
             MODULE.validate_synthesis({**valid_clock, "thirty_second_review": ["   "]}, ["01"], 1000, study_mode="video")
+        with self.assertRaisesRegex(RuntimeError, "out-of-range timestamp"):
+            MODULE.validate_synthesis(
+                {**base, "article_markdown": base["article_markdown"].replace("99:99:99", "01:00:00")},
+                ["01"],
+                1000,
+                study_mode="video",
+                segment_durations={"01": 60.0},
+            )
+        with self.assertRaisesRegex(RuntimeError, "learning_objectives"):
+            MODULE.validate_synthesis({**valid_clock, "learning_objectives": []}, ["01"], 1000, study_mode="video")
+
+    def test_package_matches_request_reads_acquisition_request_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pkg = Path(directory) / "pkg"
+            pkg.mkdir()
+            (pkg / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "acquisition": {"request": {"frames": 7}},
+                        "transcript": {"source": "captions", "language": "en"},
+                        "visual_evidence": {"frames": [{"seconds": i, "path": f"f{i}.jpg"} for i in range(7)]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = argparse.Namespace(refresh=False, force_whisper=False, language="auto", total_frames=36)
+            self.assertTrue(MODULE.package_matches_request(pkg, args, expected_frames=7))
+            self.assertFalse(MODULE.package_matches_request(pkg, args, expected_frames=500))
+
+    def test_text_sha256_is_identical_for_crlf_and_lf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lf = Path(directory) / "lf.md"
+            crlf = Path(directory) / "crlf.md"
+            lf.write_bytes(b"line1\nline2\n")
+            crlf.write_bytes(b"line1\r\nline2\r\n")
+            self.assertEqual(MODULE.text_sha256(lf), MODULE.text_sha256(crlf))
+
+    def test_offline_blocks_playlist_discovery_before_network(self):
+        with mock.patch.object(MODULE, "discover_playlist_segments", side_effect=AssertionError("must not call network")):
+            code = MODULE.main(["--offline", "--playlist", "https://example.test/pl", "--lecture", "lec01"])
+        self.assertEqual(code, 1)
+
+    def test_render_only_bypasses_acquisition_and_translation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            combined = Path(directory) / "combined"
+            (combined / "analysis").mkdir(parents=True)
+            transcript = "[01 00:00:01] demo transcript"
+            (combined / "analysis-input.md").write_text(transcript, encoding="utf-8")
+            (combined / "manifest.json").write_text(
+                json.dumps({"videos": [{"segment": "01", "duration_seconds": 60, "url": "https://example.test/v"}]}),
+                encoding="utf-8",
+            )
+            article = ("深入讲解核心机制与边界。" * 30) + " [01 00:00:01](https://example.test/v?t=1s)"
+            cached = {
+                "schema_version": 1,
+                "study_mode": "video",
+                "domain": "cs",
+                "transcript_sha256": MODULE.text_sha256(transcript),
+                "result": {
+                    "article_markdown": article,
+                    "concepts": [{"id": "c1", "term": "C1", "brief_definition": "d", "evidence": [{"segment": "01", "seconds": 1}]}],
+                    "thirty_second_review": ["r"],
+                    "learning_objectives": ["o"],
+                    "course_map": ["m"],
+                    "timeline": [],
+                    "arguments": [],
+                    "misconceptions": [],
+                    "memory_anchors": [],
+                    "recall_questions": [],
+                    "omitted_ledger": [],
+                },
+            }
+            (combined / "analysis" / "synthesis-ok.json").write_text(json.dumps(cached), encoding="utf-8")
+            with (
+                mock.patch.object(MODULE, "resolve_packages", side_effect=AssertionError("must not acquire")),
+                mock.patch.object(MODULE, "translate_packages", side_effect=AssertionError("must not translate")),
+            ):
+                code = MODULE.main(
+                    ["--render-only", "--study-mode", "video", "--combined-dir", str(combined), "--overwrite-analysis"]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue((combined / "lecture-article.md").exists())
 
 
 if __name__ == "__main__":

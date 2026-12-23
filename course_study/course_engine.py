@@ -26,9 +26,11 @@ from .common import (
     segment_minor,
     stamp,
     subtitle_prefix,
+    text_sha256,
     timestamp_url,
     upsert_managed_block as managed,
     write_json,
+    write_managed_document,
 )
 from .profile import (
     SKILL_PROFILES,
@@ -338,8 +340,8 @@ class Publisher:
                 f'{lecture}: {len(spec["concepts"])-len(result["concepts"])} concept(s) lost during normalization '
                 '(check that every concept has evidence inside a known segment)')
         PIPE.validate_synthesis(result,list(videos),len((source/'analysis-input.md').read_text(encoding='utf-8')))
-        fingerprint = hashlib.sha256((analysis/'article-source.md').read_bytes()).hexdigest()
-        transcript_sha256 = hashlib.sha256((source/'analysis-input.md').read_bytes()).hexdigest()
+        fingerprint = text_sha256(analysis/'article-source.md')
+        transcript_sha256 = text_sha256(source/'analysis-input.md')
         cache = dict(producer=self.profile['producer'],method=self.profile['analysis_method'],
                      article_source_sha256=fingerprint,transcript_sha256=transcript_sha256,result=result)
         write_json(analysis/'synthesis-session-v1.json',cache)
@@ -350,22 +352,31 @@ class Publisher:
 
         # Snapshot only files that this publication could augment, not a broad Vault backup.
         backup = analysis/'vault-before'
+        lecture_dir = VAULT/'lectures'/lecture
         paths = [VAULT/'concepts'/f'{OBS.safe_filename(c["term"])}.md' for c in result['concepts']]
-        paths += [VAULT/'indexes'/'Lecture Index.md',VAULT/'indexes'/'Concept Index.md',VAULT/'00-Course-Map.md',VAULT/'.obsidian'/'graph.json']
+        paths += [
+            VAULT/'indexes'/'Lecture Index.md',
+            VAULT/'indexes'/'Concept Index.md',
+            VAULT/'00-Course-Map.md',
+            VAULT/'.obsidian'/'graph.json',
+            lecture_dir/f'{lecture}-notes.md',
+            lecture_dir/f'{lecture}-review.md',
+            lecture_dir/f'{lecture}-visual-context.md',
+            lecture_dir/f'{lecture}-subtitles.md',
+        ]
         for p in paths:
             if p.exists():
                 dest = backup/p.relative_to(VAULT)
                 if not dest.exists():
                     dest.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copy2(p,dest)
-        lecture_dir = VAULT/'lectures'/lecture
         lecture_dir.mkdir(parents=True,exist_ok=True)
         sub = style['subtitle_page']
         subtitle_page = sub['header'].format(lecture=lecture)
         for seg in segments:
             prefix=subtitle_prefix(lecture, seg['id'])
             subtitle_page += sub['segment'].format(segment=seg['id'], url=seg['url'], duration=stamp(seg['duration_seconds']), prefix=prefix, lecture=lecture)
-        (lecture_dir/f'{lecture}-subtitles.md').write_text(subtitle_page,encoding='utf-8')
+        write_managed_document(lecture_dir/f'{lecture}-subtitles.md', subtitle_page)
         code = OBS.build_package(
             source,
             VAULT,

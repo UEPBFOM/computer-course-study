@@ -15,6 +15,7 @@ from .common import (
     subtitle_prefix,
     timestamp_link,
     upsert_managed_block,
+    write_managed_document,
 )
 
 
@@ -657,14 +658,14 @@ def build_package(
     article_available = article_destination.exists()
 
     notes = (source / "course-notes.md").read_text(encoding="utf-8")
-    (lecture_dir / f"{lecture}-notes.md").write_text(
+    write_managed_document(
+        lecture_dir / f"{lecture}-notes.md",
         add_lecture_frontmatter(notes, lecture, concepts, article_available, tag_prefix=prefix),
-        encoding="utf-8",
     )
     review = (source / "review.md").read_text(encoding="utf-8")
-    (lecture_dir / f"{lecture}-review.md").write_text(
+    write_managed_document(
+        lecture_dir / f"{lecture}-review.md",
         f"---\ntags:\n  - {prefix}/review\n---\n\n[[lectures/{lecture}/{lecture}-notes|返回主笔记]]\n\n" + review,
-        encoding="utf-8",
     )
 
     source_url = manifest.get("video", {}).get("url")
@@ -706,7 +707,7 @@ def build_package(
             )
         visual_parts.append(rendered)
     visual = "\n\n".join(visual_parts)
-    (lecture_dir / f"{lecture}-visual-context.md").write_text(visual, encoding="utf-8")
+    write_managed_document(lecture_dir / f"{lecture}-visual-context.md", visual)
 
     write_indexes(
         vault,

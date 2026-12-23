@@ -22,7 +22,7 @@ from typing import Any, Iterable
 from . import build_obsidian_vault as VAULT
 from . import ingest_video as INGEST
 from . import translate_transcript as TRANSLATE
-from .common import build_url_opener, copy_if_changed as copy_file, read_json, subtitle_prefix
+from .common import build_url_opener, copy_if_changed as copy_file, read_json, subtitle_prefix, text_sha256
 from .profile import load_profile
 
 
@@ -327,13 +327,18 @@ def metadata_duration(args: argparse.Namespace, spec: SegmentSpec) -> float:
     return float(info.get("duration") or 0.0)
 
 
-def package_matches_request(package: Path, args: argparse.Namespace) -> bool:
+def package_matches_request(
+    package: Path,
+    args: argparse.Namespace,
+    expected_frames: int | None = None,
+) -> bool:
     """Ensure a cached acquisition package still satisfies the current acquisition flags."""
     if getattr(args, "refresh", False):
         return False
     manifest = read_json(package / "manifest.json")
     transcript_meta = manifest.get("transcript") or {}
-    req_sig = (manifest.get("acquisition") or {}).get("request_signature") or {}
+    acquisition = manifest.get("acquisition") or {}
+    req_sig = acquisition.get("request") or acquisition.get("request_signature") or {}
     if getattr(args, "force_whisper", False):
         source = str(transcript_meta.get("source") or "").lower()
         engine = str(transcript_meta.get("engine") or "").lower()
@@ -343,15 +348,15 @@ def package_matches_request(package: Path, args: argparse.Namespace) -> bool:
     cached_lang = str(transcript_meta.get("language") or "").strip().lower()
     if req_lang != "auto" and cached_lang and not cached_lang.startswith(req_lang):
         return False
-    requested_frames = getattr(args, "total_frames", 0)
+    target_frames = getattr(args, "total_frames", 0) if expected_frames is None else expected_frames
     frames = (manifest.get("visual_evidence") or {}).get("frames") or []
     cached_requested_frames = req_sig.get("frames")
-    if requested_frames == 0 and (frames or (isinstance(cached_requested_frames, int) and cached_requested_frames > 0)):
+    if target_frames == 0 and (frames or (isinstance(cached_requested_frames, int) and cached_requested_frames > 0)):
         return False
-    if requested_frames > 0:
+    if target_frames > 0:
         if not frames:
             return False
-        if isinstance(cached_requested_frames, int) and cached_requested_frames < requested_frames:
+        if isinstance(cached_requested_frames, int) and cached_requested_frames < target_frames:
             return False
     return True
 
@@ -359,33 +364,45 @@ def package_matches_request(package: Path, args: argparse.Namespace) -> bool:
 def resolve_packages(args: argparse.Namespace, specs: list[SegmentSpec]) -> list[tuple[SegmentSpec, Path, dict[str, Any]]]:
     explicit = parse_package_specs(args.segment_package)
     resolved: dict[str, Path] = {}
+    cached_candidates: dict[str, Path] = {}
     durations: dict[str, float] = {}
-    unresolved: list[SegmentSpec] = []
+    missing_duration: list[SegmentSpec] = []
     for spec in specs:
         explicit_pkg = spec.package or explicit.get(spec.label)
         if explicit_pkg:
-            package = explicit_pkg
+            if not valid_package(explicit_pkg):
+                raise RuntimeError(f"Invalid acquisition package for {spec.label}: {explicit_pkg}")
+            resolved[spec.label] = explicit_pkg
+            durations[spec.label] = float(read_json(explicit_pkg / "manifest.json")["video"].get("duration_seconds") or 0)
+            continue
+        candidate = None if getattr(args, "refresh", False) else find_cached_package(args.output_root, spec.source)
+        if candidate and valid_package(candidate):
+            cached_candidates[spec.label] = candidate
+            durations[spec.label] = float(read_json(candidate / "manifest.json")["video"].get("duration_seconds") or 0)
         else:
-            candidate = find_cached_package(args.output_root, spec.source)
-            package = candidate if (candidate and package_matches_request(candidate, args)) else None
-        if package:
-            if not valid_package(package):
-                raise RuntimeError(f"Invalid acquisition package for {spec.label}: {package}")
-            resolved[spec.label] = package
-            durations[spec.label] = float(read_json(package / "manifest.json")["video"].get("duration_seconds") or 0)
-        else:
-            unresolved.append(spec)
-    if args.offline and unresolved:
-        labels = ", ".join(item.label for item in unresolved)
+            missing_duration.append(spec)
+    if args.offline and missing_duration:
+        labels = ", ".join(item.label for item in missing_duration)
         raise RuntimeError(f"Offline mode has no cached package for: {labels}")
-    if unresolved:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(unresolved))) as pool:
-            future_map = {pool.submit(metadata_duration, args, item): item for item in unresolved}
+    if missing_duration:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(missing_duration))) as pool:
+            future_map = {pool.submit(metadata_duration, args, item): item for item in missing_duration}
             for future in concurrent.futures.as_completed(future_map):
                 item = future_map[future]
                 durations[item.label] = future.result()
     frame_counts = allocate_frame_counts([durations[item.label] for item in specs], args.total_frames)
-    to_acquire = [(item, frames) for item, frames in zip(specs, frame_counts) if item.label not in resolved]
+    to_acquire: list[tuple[SegmentSpec, int]] = []
+    for item, frames in zip(specs, frame_counts):
+        if item.label in resolved:
+            continue
+        candidate = cached_candidates.get(item.label)
+        if candidate and package_matches_request(candidate, args, expected_frames=frames):
+            resolved[item.label] = candidate
+        else:
+            to_acquire.append((item, frames))
+    if args.offline and to_acquire:
+        labels = ", ".join(item.label for item, _ in to_acquire)
+        raise RuntimeError(f"Offline mode has no matching cached package for: {labels}")
     if to_acquire:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(to_acquire))) as pool:
             future_map = {
@@ -1087,6 +1104,7 @@ def validate_synthesis(
     segment_labels: list[str],
     transcript_chars: int,
     study_mode: str = "course",
+    segment_durations: dict[str, float] | None = None,
 ) -> None:
     article = result.get("article_markdown")
     if study_mode == "video":
@@ -1098,9 +1116,15 @@ def validate_synthesis(
     if not isinstance(article, str) or len(article.strip()) < min_chars:
         raise RuntimeError("Synthesis article is too short for the source transcript")
     for label in segment_labels:
+        limit = (segment_durations or {}).get(label)
         for hh, mm, ss in re.findall(rf"\[{re.escape(label)}\s+(\d{{2}}):(\d{{2}}):(\d{{2}})\]", article):
             if int(mm) >= 60 or int(ss) >= 60:
                 raise RuntimeError(f"Synthesis article contains invalid timestamp [{label} {hh}:{mm}:{ss}]")
+            seconds = int(hh) * 3600 + int(mm) * 60 + int(ss)
+            if limit is not None and limit > 0 and seconds > limit + 2:
+                raise RuntimeError(
+                    f"Synthesis article cites out-of-range timestamp [{label} {hh}:{mm}:{ss}] (duration {int(limit)}s)"
+                )
     missing = [
         label
         for label in segment_labels
@@ -1130,8 +1154,9 @@ def validate_synthesis(
     missing_lists = [name for name in required_lists if not isinstance(result.get(name), list)]
     if missing_lists:
         raise RuntimeError(f"Synthesis is missing list fields: {', '.join(missing_lists)}")
-    if not any(isinstance(item, str) and item.strip() for item in result["thirty_second_review"]):
-        raise RuntimeError("Synthesis thirty_second_review must contain at least one non-empty point")
+    for field in ("thirty_second_review", "learning_objectives", "course_map"):
+        if not any(isinstance(item, str) and item.strip() for item in result[field]):
+            raise RuntimeError(f"Synthesis {field} must contain at least one non-empty point")
 
 
 def normalized_concept_id(value: str) -> str:
@@ -1307,7 +1332,7 @@ def analyze_course(
     domain = getattr(args, "domain", "cs")
     dom = domain_profile(domain)
     full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
-    transcript_sha256 = hashlib.sha256(full_transcript.encode("utf-8")).hexdigest()
+    transcript_sha256 = text_sha256(full_transcript)
     prompt = synthesis_prompt(args, full_transcript, chunk_results, manifest)
     signature = sha256_json(
         {
@@ -1381,7 +1406,14 @@ def analyze_course(
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
     result = normalize_synthesis(result, manifest)
-    validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript), study_mode=study_mode)
+    durations = {item["segment"]: float(item.get("duration_seconds") or 0) for item in manifest.get("videos", [])}
+    validate_synthesis(
+        result,
+        [item["segment"] for item in manifest["videos"]],
+        len(full_transcript),
+        study_mode=study_mode,
+        segment_durations=durations,
+    )
     return result, publish_analysis(args, combined_dir, result)
 
 
@@ -1405,7 +1437,8 @@ def render_cached_analysis(
     input_path = combined_dir / "analysis-input.md"
     full_transcript = input_path.read_text(encoding="utf-8")
     input_mtime = input_path.stat().st_mtime
-    transcript_sha256 = hashlib.sha256(full_transcript.encode("utf-8")).hexdigest()
+    transcript_sha256 = text_sha256(full_transcript)
+    durations = {item["segment"]: float(item.get("duration_seconds") or 0) for item in manifest.get("videos", [])}
     for path in candidates:
         try:
             payload = read_json(path)
@@ -1421,7 +1454,11 @@ def render_cached_analysis(
                 continue
             result = normalize_synthesis(payload["result"], manifest)
             validate_synthesis(
-                result, [item["segment"] for item in manifest["videos"]], len(full_transcript), study_mode=study_mode
+                result,
+                [item["segment"] for item in manifest["videos"]],
+                len(full_transcript),
+                study_mode=study_mode,
+                segment_durations=durations,
             )
             return result, publish_analysis(args, combined_dir, result)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
@@ -1594,9 +1631,56 @@ def main(argv: list[str] | None = None) -> int:
     args.output_root = args.output_root.expanduser().resolve()
     state: PipelineState | None = None
     try:
+        if args.render_only and not (args.segment or args.segment_package or args.playlist):
+            args.lecture = normalize_lecture_id(
+                args.lecture,
+                study_mode=args.study_mode,
+                video_source=None,
+                lecture_explicit=_flag_was_passed(raw_argv, "--lecture"),
+            )
+            combined_dir = (
+                args.combined_dir.expanduser().resolve()
+                if args.combined_dir
+                else args.output_root / f"{INGEST.safe_component(args.course)}-{args.lecture}-study"
+            )
+            manifest_path = combined_dir / "manifest.json"
+            if not manifest_path.exists():
+                raise RuntimeError(f"--render-only requires an existing prepared package at {combined_dir}")
+            manifest = read_json(manifest_path)
+            _, protected = render_cached_analysis(args, combined_dir, manifest)
+            if args.vault:
+                exit_code = VAULT.build_package(
+                    combined_dir,
+                    args.vault.expanduser().resolve(),
+                    args.course,
+                    args.lecture,
+                    None,
+                    overwrite_article=args.overwrite_analysis,
+                    tag_prefix=getattr(args, "tag_prefix", None) or VAULT.derive_tag_prefix(args.course),
+                )
+                if exit_code:
+                    raise RuntimeError(f"Vault synchronization failed with exit code {exit_code}")
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "package": str(combined_dir),
+                        "segments": len(manifest.get("videos", [])),
+                        "render_only": True,
+                        "protected_existing_files": protected,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         specs = parse_segment_specs(args.segment)
         packages = parse_package_specs(args.segment_package)
         if args.playlist:
+            if args.offline:
+                raise RuntimeError(
+                    "Offline mode forbids remote playlist discovery; pass --segment-package or cached --segment inputs"
+                )
             discovered = discover_playlist_segments(
                 args.playlist,
                 args.lecture,
@@ -1628,6 +1712,35 @@ def main(argv: list[str] | None = None) -> int:
             if args.combined_dir
             else args.output_root / f"{INGEST.safe_component(args.course)}-{args.lecture}-study"
         )
+        if args.render_only and (combined_dir / "manifest.json").exists() and (combined_dir / "analysis-input.md").exists():
+            manifest = read_json(combined_dir / "manifest.json")
+            _, protected = render_cached_analysis(args, combined_dir, manifest)
+            if args.vault:
+                exit_code = VAULT.build_package(
+                    combined_dir,
+                    args.vault.expanduser().resolve(),
+                    args.course,
+                    args.lecture,
+                    None,
+                    overwrite_article=args.overwrite_analysis,
+                    tag_prefix=getattr(args, "tag_prefix", None) or VAULT.derive_tag_prefix(args.course),
+                )
+                if exit_code:
+                    raise RuntimeError(f"Vault synchronization failed with exit code {exit_code}")
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "package": str(combined_dir),
+                        "segments": len(manifest.get("videos", [])),
+                        "render_only": True,
+                        "protected_existing_files": protected,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         state = PipelineState(combined_dir / "pipeline-manifest.json", pipeline_signature(args, specs))
         state.mark("acquisition", "running")
         resolved = resolve_packages(args, specs)
