@@ -282,7 +282,16 @@ class Publisher:
 
     def published(self, lecture):
         path = self.study_dir(lecture)/'pipeline-manifest.json'
-        return path.exists() and read_json(path)['stages'].get('publication',{}).get('status')=='complete'
+        if not path.exists():
+            return False
+        pub = (read_json(path).get('stages') or {}).get('publication') or {}
+        if pub.get('status') != 'complete':
+            return False
+        recorded_vault = pub.get('vault')
+        target = (self.VAULT/'lectures'/lecture).resolve()
+        if recorded_vault:
+            return Path(recorded_vault).resolve() == target
+        return target.is_dir()
 
     def compile_one(self, num):
         PIPE, OBS, VAULT, style = self.PIPE, self.OBS, self.VAULT, self.style
@@ -330,8 +339,9 @@ class Publisher:
                 '(check that every concept has evidence inside a known segment)')
         PIPE.validate_synthesis(result,list(videos),len((source/'analysis-input.md').read_text(encoding='utf-8')))
         fingerprint = hashlib.sha256((analysis/'article-source.md').read_bytes()).hexdigest()
+        transcript_sha256 = hashlib.sha256((source/'analysis-input.md').read_bytes()).hexdigest()
         cache = dict(producer=self.profile['producer'],method=self.profile['analysis_method'],
-                     article_source_sha256=fingerprint,result=result)
+                     article_source_sha256=fingerprint,transcript_sha256=transcript_sha256,result=result)
         write_json(analysis/'synthesis-session-v1.json',cache)
         write_json(analysis/'coverage-ledger.json',dict(complete_timeline=True,intervals=coverage))
         write_json(analysis/'visual-descriptions.json',descriptions)

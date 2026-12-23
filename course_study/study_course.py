@@ -327,13 +327,47 @@ def metadata_duration(args: argparse.Namespace, spec: SegmentSpec) -> float:
     return float(info.get("duration") or 0.0)
 
 
+def package_matches_request(package: Path, args: argparse.Namespace) -> bool:
+    """Ensure a cached acquisition package still satisfies the current acquisition flags."""
+    if getattr(args, "refresh", False):
+        return False
+    manifest = read_json(package / "manifest.json")
+    transcript_meta = manifest.get("transcript") or {}
+    req_sig = (manifest.get("acquisition") or {}).get("request_signature") or {}
+    if getattr(args, "force_whisper", False):
+        source = str(transcript_meta.get("source") or "").lower()
+        engine = str(transcript_meta.get("engine") or "").lower()
+        if "whisper" not in source and "whisper" not in engine:
+            return False
+    req_lang = (getattr(args, "language", "auto") or "auto").strip().lower()
+    cached_lang = str(transcript_meta.get("language") or "").strip().lower()
+    if req_lang != "auto" and cached_lang and not cached_lang.startswith(req_lang):
+        return False
+    requested_frames = getattr(args, "total_frames", 0)
+    frames = (manifest.get("visual_evidence") or {}).get("frames") or []
+    cached_requested_frames = req_sig.get("frames")
+    if requested_frames == 0 and (frames or (isinstance(cached_requested_frames, int) and cached_requested_frames > 0)):
+        return False
+    if requested_frames > 0:
+        if not frames:
+            return False
+        if isinstance(cached_requested_frames, int) and cached_requested_frames < requested_frames:
+            return False
+    return True
+
+
 def resolve_packages(args: argparse.Namespace, specs: list[SegmentSpec]) -> list[tuple[SegmentSpec, Path, dict[str, Any]]]:
     explicit = parse_package_specs(args.segment_package)
     resolved: dict[str, Path] = {}
     durations: dict[str, float] = {}
     unresolved: list[SegmentSpec] = []
     for spec in specs:
-        package = spec.package or explicit.get(spec.label) or find_cached_package(args.output_root, spec.source)
+        explicit_pkg = spec.package or explicit.get(spec.label)
+        if explicit_pkg:
+            package = explicit_pkg
+        else:
+            candidate = find_cached_package(args.output_root, spec.source)
+            package = candidate if (candidate and package_matches_request(candidate, args)) else None
         if package:
             if not valid_package(package):
                 raise RuntimeError(f"Invalid acquisition package for {spec.label}: {package}")
@@ -406,11 +440,18 @@ def translate_packages(
     translation_base_url = args.translation_base_url or args.base_url
     translation_key_env = args.translation_api_key_env or args.api_key_env
     if total_missing:
+        offline = bool(getattr(args, "offline", False))
         if args.translation_provider == "argos":
             translator = TRANSLATE.find_argos_translation(
-                args.install_argos_model, getattr(args, "argos_model_file", None)
+                False if offline else args.install_argos_model,
+                getattr(args, "argos_model_file", None),
             )
         else:
+            if offline:
+                raise RuntimeError(
+                    "Offline mode forbids remote OpenAI-compatible translation for uncached cues; "
+                    "use --translation-provider argos or --translation-mode none"
+                )
             if not translation_base_url:
                 raise RuntimeError("--base-url is required for OpenAI-compatible translation")
             api_key = os.environ.get(translation_key_env)
@@ -659,12 +700,16 @@ class PipelineState:
         else:
             current = {}
         if current.get("signature") != signature:
+            preserved_stages: dict[str, Any] = {}
+            existing_pub = (current.get("stages") or {}).get("publication")
+            if isinstance(existing_pub, dict) and existing_pub.get("status") == "complete":
+                preserved_stages["publication"] = existing_pub
             current = {
                 "schema_version": SCHEMA_VERSION,
                 "pipeline_version": PIPELINE_VERSION,
                 "signature": signature,
                 "created_at": utc_now(),
-                "stages": {},
+                "stages": preserved_stages,
             }
         self.payload = current
         self.write()
@@ -915,6 +960,8 @@ def analyze_chunks(
         cache_path = analysis_dir / f'{chunk["chunk_id"]}.{signature[:16]}.result.json'
         if cache_path.exists() and not args.refresh_analysis:
             return read_json(cache_path)
+        if getattr(args, "offline", False):
+            raise RuntimeError("Offline mode forbids remote analysis API calls; use --prepare-only or --render-only")
         result, usage = complete_json(
             args.base_url,
             api_key,
@@ -1050,10 +1097,14 @@ def validate_synthesis(
         min_concepts, max_concepts = 5, 20
     if not isinstance(article, str) or len(article.strip()) < min_chars:
         raise RuntimeError("Synthesis article is too short for the source transcript")
+    for label in segment_labels:
+        for hh, mm, ss in re.findall(rf"\[{re.escape(label)}\s+(\d{{2}}):(\d{{2}}):(\d{{2}})\]", article):
+            if int(mm) >= 60 or int(ss) >= 60:
+                raise RuntimeError(f"Synthesis article contains invalid timestamp [{label} {hh}:{mm}:{ss}]")
     missing = [
         label
         for label in segment_labels
-        if not re.search(rf"\[{re.escape(label)}\s+\d{{2}}:\d{{2}}:\d{{2}}\]", article)
+        if not re.search(rf"\[{re.escape(label)}\s+\d{{2}}:[0-5]\d:[0-5]\d\]", article)
     ]
     if missing:
         raise RuntimeError(
@@ -1062,6 +1113,9 @@ def validate_synthesis(
     concepts = result.get("concepts")
     if not isinstance(concepts, list) or not min_concepts <= len(concepts) <= max_concepts:
         raise RuntimeError(f"Synthesis must contain {min_concepts}-{max_concepts} core concepts")
+    for idx, concept in enumerate(concepts):
+        if not isinstance(concept, dict) or not str(concept.get("id") or "").strip() or not str(concept.get("term") or "").strip():
+            raise RuntimeError(f"Synthesis concept[{idx}] must have non-empty id and term")
     required_lists = (
         "thirty_second_review",
         "learning_objectives",
@@ -1076,6 +1130,8 @@ def validate_synthesis(
     missing_lists = [name for name in required_lists if not isinstance(result.get(name), list)]
     if missing_lists:
         raise RuntimeError(f"Synthesis is missing list fields: {', '.join(missing_lists)}")
+    if not any(isinstance(item, str) and item.strip() for item in result["thirty_second_review"]):
+        raise RuntimeError("Synthesis thirty_second_review must contain at least one non-empty point")
 
 
 def normalized_concept_id(value: str) -> str:
@@ -1251,6 +1307,7 @@ def analyze_course(
     domain = getattr(args, "domain", "cs")
     dom = domain_profile(domain)
     full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
+    transcript_sha256 = hashlib.sha256(full_transcript.encode("utf-8")).hexdigest()
     prompt = synthesis_prompt(args, full_transcript, chunk_results, manifest)
     signature = sha256_json(
         {
@@ -1274,6 +1331,8 @@ def analyze_course(
             result = meta_cached["result"]
             meta_usage = meta_cached.get("usage") or {}
         else:
+            if getattr(args, "offline", False):
+                raise RuntimeError("Offline mode forbids remote analysis API calls; use --prepare-only or --render-only")
             result, meta_usage = complete_json(
                 args.base_url,
                 api_key,
@@ -1295,6 +1354,8 @@ def analyze_course(
             )
         article_usage: dict[str, Any] = {}
         if not isinstance(result.get("article_markdown"), str) or not result["article_markdown"].strip():
+            if getattr(args, "offline", False):
+                raise RuntimeError("Offline mode forbids remote analysis API calls; use --prepare-only or --render-only")
             narrative_prompt = article_prompt(args, full_transcript, chunk_results, manifest, result)
             article_raw, article_usage = complete_text(
                 args.base_url,
@@ -1311,6 +1372,7 @@ def analyze_course(
         cached = {
             "schema_version": 1,
             "signature": signature,
+            "transcript_sha256": transcript_sha256,
             "study_mode": study_mode,
             "domain": domain,
             "usage": usage,
@@ -1340,13 +1402,22 @@ def render_cached_analysis(
         raise RuntimeError("No cached synthesis found; run one normal analysis first")
     study_mode = getattr(args, "study_mode", "course")
     domain = getattr(args, "domain", "cs")
-    full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
+    input_path = combined_dir / "analysis-input.md"
+    full_transcript = input_path.read_text(encoding="utf-8")
+    input_mtime = input_path.stat().st_mtime
+    transcript_sha256 = hashlib.sha256(full_transcript.encode("utf-8")).hexdigest()
     for path in candidates:
         try:
             payload = read_json(path)
             if payload.get("domain", "cs") != domain:
                 continue
             if payload.get("study_mode", "course") != study_mode:
+                continue
+            cached_hash = payload.get("transcript_sha256")
+            if cached_hash:
+                if cached_hash != transcript_sha256:
+                    continue
+            elif path.stat().st_mtime < input_mtime:
                 continue
             result = normalize_synthesis(payload["result"], manifest)
             validate_synthesis(

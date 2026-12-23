@@ -18,7 +18,9 @@ from .common import read_json
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SCRIPTS = SKILL_ROOT / "scripts"
-SKILL_PROFILES = SKILL_ROOT / "profiles"
+_REPO_PROFILES = SKILL_ROOT / "profiles"
+_BUNDLED_PROFILES = Path(__file__).resolve().parent / "_profiles"
+SKILL_PROFILES = _REPO_PROFILES if _REPO_PROFILES.is_dir() else _BUNDLED_PROFILES
 
 
 def find_profiles(start: Path | None = None) -> Path:

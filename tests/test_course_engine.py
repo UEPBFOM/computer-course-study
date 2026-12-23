@@ -168,6 +168,26 @@ class SpecsLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ENGINE.PublicationError, "non-numeric start time"):
             ENGINE.parse_corrections({"02.1|abc": "text"}, "c.json")
 
+    def test_published_checks_target_vault_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vault_a = root / "vault-a"
+            vault_b = root / "vault-b"
+            study_dir = root / "DEMO-lec01-study"
+            study_dir.mkdir()
+            ENGINE.write_json(
+                study_dir / "pipeline-manifest.json",
+                {"stages": {"publication": {"status": "complete", "vault": str(vault_a / "lectures" / "lec01")}}},
+            )
+            pub = ENGINE.Publisher.__new__(ENGINE.Publisher)
+            pub.course = "DEMO"
+            pub.ROOT = root
+            pub.profile = {"study_dir": "{course}-{lecture}-study"}
+            pub.VAULT = vault_a
+            self.assertTrue(pub.published("lec01"))
+            pub.VAULT = vault_b
+            self.assertFalse(pub.published("lec01"))
+
 
 class InspectContextTests(unittest.TestCase):
     def test_usage_message_without_arguments(self):

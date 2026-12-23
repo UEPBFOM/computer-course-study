@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Iterable, NamedTuple
 
 from .common import build_url_opener, clock_time, read_json, timestamp_link, write_json
+from .profile import SKILL_PROFILES
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 KANA_RE = re.compile(r"[\u3040-\u30ff]")
@@ -50,7 +51,7 @@ def passthrough_cues(cues: list[dict]) -> list[dict]:
 
 TERMINAL_RE = re.compile(r"[.!?][\"')\]]?$")
 SPEAKER_RE = re.compile(r"^[A-Z][A-Z .'-]{1,30}:\s")
-GLOSSARY_DIR = Path(__file__).resolve().parents[1] / "profiles" / "_glossaries"
+GLOSSARY_DIR = SKILL_PROFILES / "_glossaries"
 
 
 class Glossary(NamedTuple):

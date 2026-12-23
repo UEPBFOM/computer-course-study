@@ -27,5 +27,12 @@ course-vault = "course_study.build_obsidian_vault:main"
 course-publish = "course_study.publish_course:main"
 course-inspect = "course_study.inspect_context:main"
 
-[tool.setuptools.packages.find]
-include = ["course_study*"]
+[tool.setuptools]
+packages = ["course_study", "course_study._profiles"]
+
+[tool.setuptools.package-dir]
+course_study = "course_study"
+"course_study._profiles" = "profiles"
+
+[tool.setuptools.package-data]
+"course_study._profiles" = ["**/*.json", "**/*.md"]

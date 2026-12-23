@@ -744,6 +744,124 @@ class ProviderAndPublishingTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             MODULE.main(["--video", "a.mp4", "--study-mode", "course"])
 
+    def test_pipeline_state_preserves_publication_stage_on_signature_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "pipeline-manifest.json"
+            state1 = MODULE.PipelineState(manifest, "sig-1")
+            state1.mark("publication", "complete", vault="/vault/lectures/lec01")
+            state2 = MODULE.PipelineState(manifest, "sig-2")
+            self.assertEqual(state2.payload["signature"], "sig-2")
+            self.assertEqual(state2.payload["stages"]["publication"]["status"], "complete")
+            self.assertEqual(state2.payload["stages"]["publication"]["vault"], "/vault/lectures/lec01")
+
+    def test_package_matches_request_checks_refresh_whisper_language_and_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pkg = Path(directory) / "pkg"
+            pkg.mkdir()
+            (pkg / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "transcript": {"source": "captions", "language": "en"},
+                        "visual_evidence": {"frames": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base = argparse.Namespace(refresh=False, force_whisper=False, language="auto", total_frames=0)
+            self.assertTrue(MODULE.package_matches_request(pkg, base))
+            self.assertFalse(MODULE.package_matches_request(pkg, argparse.Namespace(**vars(base) | {"refresh": True})))
+            self.assertFalse(MODULE.package_matches_request(pkg, argparse.Namespace(**vars(base) | {"force_whisper": True})))
+            self.assertFalse(MODULE.package_matches_request(pkg, argparse.Namespace(**vars(base) | {"language": "zh"})))
+            self.assertFalse(MODULE.package_matches_request(pkg, argparse.Namespace(**vars(base) | {"total_frames": 10})))
+
+    def test_render_cached_analysis_rejects_stale_transcript_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "analysis").mkdir()
+            old_transcript = "[01 00:00:01] old"
+            (root / "analysis-input.md").write_text("[01 00:00:01] updated", encoding="utf-8")
+            article = ("深入讲解核心机制与边界。" * 30) + " [01 00:00:01](https://example.test/v?t=1s)"
+            cached = {
+                "schema_version": 1,
+                "study_mode": "video",
+                "domain": "cs",
+                "transcript_sha256": MODULE.hashlib.sha256(old_transcript.encode("utf-8")).hexdigest(),
+                "result": {
+                    "article_markdown": article,
+                    "concepts": [{"id": "c1", "term": "C1", "brief_definition": "d", "evidence": [{"segment": "01", "seconds": 1}]}],
+                    "thirty_second_review": ["r"],
+                    "learning_objectives": ["o"],
+                    "course_map": ["m"],
+                    "timeline": [],
+                    "arguments": [],
+                    "misconceptions": [],
+                    "memory_anchors": [],
+                    "recall_questions": [],
+                    "omitted_ledger": [],
+                },
+            }
+            (root / "analysis" / "synthesis-stale.json").write_text(json.dumps(cached), encoding="utf-8")
+            args = argparse.Namespace(course="C", lecture="v1", study_mode="video", domain="cs", overwrite_analysis=True)
+            manifest = {"videos": [{"segment": "01", "duration_seconds": 60, "url": "https://example.test/v"}]}
+            with self.assertRaisesRegex(RuntimeError, "No valid cached synthesis"):
+                MODULE.render_cached_analysis(args, root, manifest)
+
+    def test_offline_blocks_remote_translation_and_analysis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pkg = root / "seg01"
+            pkg.mkdir()
+            (pkg / "transcript.json").write_text(
+                json.dumps({"segments": [{"start": 0, "end": 5, "text": "English caption requiring translation."}]}),
+                encoding="utf-8",
+            )
+            args = argparse.Namespace(
+                course="C",
+                lecture="lec01",
+                offline=True,
+                translation_mode="translate",
+                translation_provider="openai-compatible",
+                translation_model="gpt-5-mini",
+                translation_base_url="https://relay.test/v1",
+                translation_api_key_env="KEY",
+                base_url="https://relay.test/v1",
+                api_key_env="KEY",
+                install_argos_model=False,
+                target_seconds=9.0,
+                max_seconds=12.0,
+                workers=1,
+            )
+            resolved = [(MODULE.SegmentSpec("01", "https://example.test/1"), pkg, {"video": {"url": "https://example.test/1"}})]
+            with self.assertRaisesRegex(RuntimeError, "Offline mode forbids remote"):
+                MODULE.translate_packages(args, resolved, root / "combined")
+
+    def test_validate_synthesis_rejects_invalid_clock_and_empty_fields(self):
+        base = {
+            "article_markdown": ("深入讲解核心机制与边界。" * 30) + " [01 99:99:99](https://example.test/v?t=1s)",
+            "concepts": [{"id": "c1", "term": "C1"}],
+            "thirty_second_review": ["r"],
+            "learning_objectives": ["o"],
+            "course_map": ["m"],
+            "timeline": [],
+            "arguments": [],
+            "misconceptions": [],
+            "memory_anchors": [],
+            "recall_questions": [],
+            "omitted_ledger": [],
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid timestamp"):
+            MODULE.validate_synthesis(base, ["01"], 1000, study_mode="video")
+
+        mixed = {**base, "article_markdown": base["article_markdown"] + " [01 00:00:05](https://example.test/v?t=5s)"}
+        with self.assertRaisesRegex(RuntimeError, "invalid timestamp"):
+            MODULE.validate_synthesis(mixed, ["01"], 1000, study_mode="video")
+
+        valid_clock = {**base, "article_markdown": base["article_markdown"].replace("99:99:99", "00:00:05")}
+        with self.assertRaisesRegex(RuntimeError, "non-empty id and term"):
+            MODULE.validate_synthesis({**valid_clock, "concepts": [{"id": "", "term": ""}]}, ["01"], 1000, study_mode="video")
+        with self.assertRaisesRegex(RuntimeError, "thirty_second_review"):
+            MODULE.validate_synthesis({**valid_clock, "thirty_second_review": ["   "]}, ["01"], 1000, study_mode="video")
+
 
 if __name__ == "__main__":
     unittest.main()
