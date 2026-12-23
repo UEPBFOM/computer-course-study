@@ -11,9 +11,41 @@ import re
 import time
 import urllib.request
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
-from .common import build_url_opener, clock_time, read_json, write_json
+from .common import build_url_opener, clock_time, read_json, timestamp_link, write_json
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+KANA_RE = re.compile(r"[\u3040-\u30ff]")
+HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+
+
+def is_predominantly_chinese(texts: Iterable[str]) -> bool:
+    """Return True when the text is mostly Chinese (and not Japanese/Korean sharing Kanji)."""
+    joined = "".join(re.sub(r"\s+", "", item) for item in texts if item)
+    if not joined:
+        return False
+    if len(KANA_RE.findall(joined)) / len(joined) >= 0.05:
+        return False
+    if len(HANGUL_RE.findall(joined)) / len(joined) >= 0.05:
+        return False
+    cjk_count = len(CJK_RE.findall(joined))
+    return cjk_count >= 4 and (cjk_count / len(joined)) >= 0.30
+
+
+def should_skip_translation(mode: str, cues: list[dict]) -> bool:
+    if mode == "none":
+        return True
+    if mode == "translate":
+        return False
+    return is_predominantly_chinese(cue.get("text", "") for cue in cues)
+
+
+def passthrough_cues(cues: list[dict]) -> list[dict]:
+    """Copy source text into translation without touching any translation cache."""
+    for cue in cues:
+        cue["translation"] = clean_text(cue.get("text", ""))
+    return cues
 
 
 TERMINAL_RE = re.compile(r"[.!?][\"')\]]?$")
@@ -127,7 +159,11 @@ def write_srt(path: Path, cues: list[dict], mode: str) -> None:
         elif mode == "zh":
             body = cue["translation"]
         else:
-            body = f'{cue["text"]}\n{cue["translation"]}'
+            body = (
+                cue["text"]
+                if cue["translation"].strip() == cue["text"].strip()
+                else f'{cue["text"]}\n{cue["translation"]}'
+            )
         lines.extend([
             str(index),
             f'{srt_time(cue["start"])} --> {srt_time(cue["end"])}',
@@ -138,15 +174,19 @@ def write_srt(path: Path, cues: list[dict], mode: str) -> None:
 
 
 def write_markdown(path: Path, cues: list[dict], title: str, source_url: str | None) -> None:
-    lines = [f"# {title}", "", f"共 {len(cues)} 个连续字幕块。中文是辅助翻译，原文是证据基准。", ""]
+    single_lang = all(cue["translation"].strip() == cue["text"].strip() for cue in cues)
+    header_note = (
+        f"共 {len(cues)} 个连续字幕块。保留原语言字幕作为证据基准。"
+        if single_lang
+        else f"共 {len(cues)} 个连续字幕块。中文是辅助翻译，原文是证据基准。"
+    )
+    lines = [f"# {title}", "", header_note, ""]
     for cue in cues:
-        timestamp = clock_time(cue["start"])
-        if source_url:
-            separator = "&" if "?" in source_url else "?"
-            stamp = f"[{timestamp}]({source_url}{separator}t={int(cue['start'])}s)"
+        stamp = timestamp_link(cue["start"], source_url)
+        if cue["translation"].strip() == cue["text"].strip():
+            lines.extend([f"## {stamp}", "", cue["text"], ""])
         else:
-            stamp = f"[{timestamp}]"
-        lines.extend([f"## {stamp}", "", cue["text"], "", cue["translation"], ""])
+            lines.extend([f"## {stamp}", "", cue["text"], "", cue["translation"], ""])
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -335,6 +375,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--title", default="Bilingual transcript")
     parser.add_argument("--source-url")
     parser.add_argument("--provider", choices=("argos", "openai-compatible"), default="argos")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "translate", "none"),
+        default="auto",
+        help="auto skips translation when captions are already predominantly Chinese",
+    )
     parser.add_argument("--install-model", action="store_true")
     parser.add_argument("--argos-model-file", type=Path, help="Local .argosmodel path (overrides ARGOS_MODEL_FILE)")
     parser.add_argument("--proxy")
@@ -361,22 +407,26 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     cache_path = args.output_dir / f"{args.prefix}-translation-cache.json"
 
-    translator = None
-    api_key = None
-    model_key = args.model
-    if args.provider == "argos":
-        translator = find_argos_translation(args.install_model, args.argos_model_file)
-        model_key = "en-zh"
+    if should_skip_translation(args.mode, cues):
+        passthrough_cues(cues)
+        translated_count = 0
     else:
-        if not args.base_url:
-            raise SystemExit("--base-url is required for openai-compatible translation")
-        api_key = os.environ.get(args.api_key_env)
-        if not api_key:
-            raise SystemExit(f"Environment variable {args.api_key_env} is empty")
+        translator = None
+        api_key = None
+        model_key = args.model
+        if args.provider == "argos":
+            translator = find_argos_translation(args.install_model, args.argos_model_file)
+            model_key = "en-zh"
+        else:
+            if not args.base_url:
+                raise SystemExit("--base-url is required for openai-compatible translation")
+            api_key = os.environ.get(args.api_key_env)
+            if not api_key:
+                raise SystemExit(f"Environment variable {args.api_key_env} is empty")
 
-    cues, translated_count = translate_cues(
-        cues, cache_path, args.provider, model_key, translator, args.base_url, api_key, glossary, proxy=args.proxy
-    )
+        cues, translated_count = translate_cues(
+            cues, cache_path, args.provider, model_key, translator, args.base_url, api_key, glossary, proxy=args.proxy
+        )
     write_srt(args.output_dir / f"{args.prefix}-en.srt", cues, "en")
     write_srt(args.output_dir / f"{args.prefix}-zh.srt", cues, "zh")
     write_srt(args.output_dir / f"{args.prefix}-bilingual.srt", cues, "bilingual")

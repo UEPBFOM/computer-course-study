@@ -1,6 +1,8 @@
 {
   "_comment": "Skill-wide defaults. A workspace overrides them in course-profiles/_defaults/profile.json and per course in course-profiles/<course>/profile.json. Placeholders in {braces} are filled by scripts/course_engine.py.",
   "lecture_id": "lec{num}",
+  "study_mode": "course",
+  "domain": "cs",
   "study_dir": "{course}-{lecture}-study",
   "producer": "current-Codex-session",
   "analysis_method": "complete-transcript-analysis-plus-inspected-keyframes",
@@ -8,6 +10,7 @@
     "workspace": "."
   },
   "translation": {
+    "mode": "auto",
     "provider": "argos",
     "argos_model_file": "",
     "glossary": "",

@@ -108,5 +108,34 @@ class TranslateCuesGlossaryTests(unittest.TestCase):
         self.assertIn("吞吐量（throughput）。", stored.values())
 
 
+class LanguageDetectionAndPassthroughTests(unittest.TestCase):
+    def test_chinese_detection_distinguishes_chinese_english_japanese_korean(self):
+        self.assertTrue(MODULE.is_predominantly_chinese(["今天我们来讲解操作系统中的虚拟内存机制。"]))
+        self.assertTrue(MODULE.is_predominantly_chinese(["缓存命中率分析"]))
+        self.assertFalse(MODULE.is_predominantly_chinese(["Today we study virtual memory in operating systems."]))
+        self.assertFalse(MODULE.is_predominantly_chinese(["今日は仮想メモリとキャッシュについて説明します。"]))
+        self.assertFalse(MODULE.is_predominantly_chinese(["오늘은 운영체제의 가상 메모리를 배웁니다."]))
+
+    def test_should_skip_translation_respects_mode_override(self):
+        zh_cues = [{"text": "这是一段中文课程字幕，用来测试自动检测。"}]
+        en_cues = [{"text": "This is an English lecture caption for testing."}]
+        self.assertTrue(MODULE.should_skip_translation("auto", zh_cues))
+        self.assertFalse(MODULE.should_skip_translation("auto", en_cues))
+        self.assertFalse(MODULE.should_skip_translation("translate", zh_cues))
+        self.assertTrue(MODULE.should_skip_translation("none", en_cues))
+
+    def test_single_language_srt_and_markdown_do_not_duplicate_lines(self):
+        cues = MODULE.passthrough_cues([{"start": 0, "end": 3, "text": "什么是梯度下降？"}])
+        with tempfile.TemporaryDirectory() as directory:
+            srt_path = Path(directory) / "out.srt"
+            md_path = Path(directory) / "out.md"
+            MODULE.write_srt(srt_path, cues, "bilingual")
+            MODULE.write_markdown(md_path, cues, "Demo", None)
+            srt_text = srt_path.read_text(encoding="utf-8-sig")
+            md_text = md_path.read_text(encoding="utf-8")
+        self.assertEqual(srt_text.count("什么是梯度下降？"), 1)
+        self.assertEqual(md_text.count("什么是梯度下降？"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

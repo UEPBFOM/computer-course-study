@@ -300,6 +300,14 @@ class ObsidianVaultTests(unittest.TestCase):
             self.assertIn("  - db186/concept", note)
             self.assertEqual(MODULE.TAG_PREFIX, "course")
 
+    def test_visual_context_avoids_duplicate_subtitle_for_same_language(self):
+        manifest = {"video": {"url": "https://example.test/v"}, "visual_evidence": {"frames": [{"seconds": 2, "path": "f1.jpg"}]}}
+        cues = [{"start": 0, "end": 5, "text": "中文原文字幕", "translation": "中文原文字幕"}]
+        rendered = MODULE.render_visual_context(manifest, cues, {}, {}, "video-demo")
+        self.assertIn("- **对应字幕**：中文原文字幕", rendered)
+        self.assertNotIn("对应中文字幕", rendered)
+        self.assertNotIn("中文原文字幕 / 中文原文字幕", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

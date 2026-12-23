@@ -671,6 +671,79 @@ class ProviderAndPublishingTests(unittest.TestCase):
             self.assertEqual(args2.course, "CUSTOM")
             self.assertIsNone(args2.vault)
 
+    def test_video_mode_validation_slugs_and_domain_prompts(self):
+        # Freeform slug sanitization & collision-resistant auto slug
+        self.assertEqual(MODULE.normalize_lecture_id("../weird/slug", study_mode="video", lecture_explicit=True), "weird-slug")
+        s1 = MODULE.normalize_lecture_id("lec01", study_mode="video", video_source="https://youtu.be/aaa", lecture_explicit=False)
+        s2 = MODULE.normalize_lecture_id("lec01", study_mode="video", video_source="https://youtu.be/bbb", lecture_explicit=False)
+        self.assertTrue(s1.startswith("video-") and s2.startswith("video-"))
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(MODULE.segment_prefix("transformer-intro", "01", "video"), "transformer-intro-1")
+        self.assertEqual(MODULE.segment_prefix("01", "01", "video"), "01-1")
+        self.assertEqual(MODULE.segment_prefix("01", "01", "course"), "lec01-1")
+
+        # Video mode accepts 1 concept and shorter article proportional to short transcript
+        short_result = {
+            "article_markdown": ("深入讲解核心原理与边界条件。" * 25) + " [01 00:00:05](https://example.test/v?t=5s)",
+            "concepts": [{"id": "c1", "term": "C1"}],
+            "thirty_second_review": ["r"],
+            "learning_objectives": ["o"],
+            "course_map": ["m"],
+            "timeline": [],
+            "arguments": [],
+            "misconceptions": [],
+            "memory_anchors": [],
+            "recall_questions": [],
+            "omitted_ledger": [],
+        }
+        MODULE.validate_synthesis(short_result, ["01"], 1000, study_mode="video")
+        with self.assertRaisesRegex(RuntimeError, "too short"):
+            MODULE.validate_synthesis(short_result, ["01"], 1000, study_mode="course")
+
+        # Domain prompt switches perspective away from CS
+        args = argparse.Namespace(course="History", lecture="video-01", domain="humanities", study_mode="video", fast_analysis=True)
+        prompt = MODULE.synthesis_prompt(args, "", [], {"videos": [{"segment": "01", "duration_seconds": 60, "url": "https://example.test"}]})
+        self.assertIn("1-15 core concepts", prompt)
+        self.assertIn("competing viewpoints", prompt)
+        self.assertNotIn("computer-systems", prompt)
+
+    def test_chinese_captions_skip_translation_without_touching_cache_or_argos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pkg = root / "seg01"
+            combined = root / "combined"
+            pkg.mkdir()
+            (pkg / "transcript.json").write_text(
+                json.dumps({"segments": [{"start": 0, "end": 5, "text": "今天我们来讲线性代数中的特征值与特征向量。"}]}),
+                encoding="utf-8",
+            )
+            manifest = {"video": {"url": "https://example.test/zh"}}
+            args = argparse.Namespace(
+                course="Math",
+                lecture="eigen-intro",
+                translation_mode="auto",
+                translation_provider="openai-compatible",
+                translation_model="gpt-5-mini",
+                translation_base_url=None,
+                translation_api_key_env="MISSING_KEY",
+                base_url=None,
+                api_key_env="MISSING_KEY",
+                install_argos_model=False,
+                target_seconds=9.0,
+                max_seconds=12.0,
+                workers=1,
+            )
+            resolved = [(MODULE.SegmentSpec("01", "https://example.test/zh"), pkg, manifest)]
+            result = MODULE.translate_packages(args, resolved, combined)
+            self.assertEqual(result["01"][0]["translation"], result["01"][0]["text"])
+            self.assertFalse((pkg / "subtitles" / "eigen-intro-1-translation-cache.json").exists())
+
+    def test_video_flag_conflicts_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            MODULE.main(["--video", "a.mp4", "--segment", "01=b.mp4"])
+        with self.assertRaises(SystemExit):
+            MODULE.main(["--video", "a.mp4", "--study-mode", "course"])
+
 
 if __name__ == "__main__":
     unittest.main()

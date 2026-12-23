@@ -281,6 +281,25 @@ def render_visual_context(
             concept_link(by_id[item]) for item in descriptor.get("concept_ids", []) if item in by_id
         ]
         value = descriptor.get("learning_value", "support")
+        same_lang = cue["translation"].strip() == cue["text"].strip()
+        before_text = (
+            before["text"]
+            if before["translation"].strip() == before["text"].strip()
+            else f"{before['text']} / {before['translation']}"
+        )
+        after_text = (
+            after["text"]
+            if after["translation"].strip() == after["text"].strip()
+            else f"{after['text']} / {after['translation']}"
+        )
+        subtitle_lines = (
+            [f"- **对应字幕**：{cue['text']}"]
+            if same_lang
+            else [
+                f"- **对应原文字幕**：{cue['text']}",
+                f"- **对应中文字幕**：{cue['translation']}",
+            ]
+        )
         lines.extend([
             f"## {number:02d}. {clock_time(seconds)} · {value}",
             "",
@@ -288,10 +307,9 @@ def render_visual_context(
             "",
             f"- **来源时间**：{timestamp_link(seconds, source_url)}",
             f"- **画面可见内容**：{descriptor.get('visible', '未提供人工画面说明。')}",
-            f"- **对应原文字幕**：{cue['text']}",
-            f"- **对应中文字幕**：{cue['translation']}",
-            f"- **前文**（{clock_time(before['start'])}）：{before['text']} / {before['translation']}",
-            f"- **后文**（{clock_time(after['start'])}）：{after['text']} / {after['translation']}",
+            *subtitle_lines,
+            f"- **前文**（{clock_time(before['start'])}）：{before_text}",
+            f"- **后文**（{clock_time(after['start'])}）：{after_text}",
             f"- **为什么重要**：{descriptor.get('why', '该帧用于恢复视频当时的视觉上下文。')}",
             f"- **辅助推断**：{descriptor.get('inference', '无。')}",
             f"- **关联概念**：{' · '.join(concept_links) if concept_links else '无'}",
@@ -394,7 +412,8 @@ def write_indexes(
         source_urls.insert(0, source_url)
     roots = [item for item in concepts if not item.get("prerequisite_ids")]
     lecture_entries: list[str] = []
-    for lecture_dir in sorted((vault / "lectures").glob("lec*")):
+    lectures_root = vault / "lectures"
+    for lecture_dir in sorted(p for p in lectures_root.iterdir() if p.is_dir()) if lectures_root.exists() else []:
         lecture_id = lecture_dir.name
         article = lecture_dir / f"{lecture_id}-lecture-article.md"
         notes = lecture_dir / f"{lecture_id}-notes.md"

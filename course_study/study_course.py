@@ -34,6 +34,88 @@ SEGMENT_LABEL_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3})?$")
 TITLE_SEGMENT_RE = re.compile(r"\b(?:Lecture|Lec)\s*(\d{1,3}(?:\.\d{1,3})?)\b", re.I)
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
 
+TRANSLATION_MODES = ("auto", "translate", "none")
+STUDY_MODES = ("course", "video")
+DOMAIN_PROFILES: dict[str, dict[str, str]] = {
+    "cs": {
+        "chunk_role": "a rigorous computer-science course analyst",
+        "meta_role": "rigorous Chinese computer-science course study metadata",
+        "article_role": "rigorous Chinese computer-science lecture-replacement articles",
+        "subject": "computer-course",
+        "article_style": "coherent engineering article",
+        "perspective": (
+            "Explain mechanisms from a computer-systems perspective, use appropriate abstraction and small examples, "
+            "and retain important original-language terms."
+        ),
+    },
+    "stem": {
+        "chunk_role": "a rigorous STEM and mathematics learning analyst",
+        "meta_role": "rigorous Chinese STEM and mathematics study metadata",
+        "article_role": "rigorous Chinese STEM and mathematics lecture-replacement articles",
+        "subject": "STEM learning-video",
+        "article_style": "coherent technical and mathematical explanation",
+        "perspective": (
+            "Explain ideas from intuition to formal definitions, equations, derivations, boundary conditions, "
+            "and counterexamples, retaining standard symbols and original terms."
+        ),
+    },
+    "humanities": {
+        "chunk_role": "a rigorous humanities, social-science, and business learning analyst",
+        "meta_role": "rigorous Chinese humanities and social-science study metadata",
+        "article_role": "rigorous Chinese humanities, social-science, and business lecture-replacement articles",
+        "subject": "humanities or social-science learning-video",
+        "article_style": "coherent analytical essay",
+        "perspective": (
+            "Reconstruct the historical or practical problem, core thesis, concrete cases or empirical evidence, "
+            "competing viewpoints, and scope limitations."
+        ),
+    },
+    "general": {
+        "chunk_role": "a rigorous learning-video analyst",
+        "meta_role": "rigorous Chinese learning-video study metadata",
+        "article_role": "rigorous Chinese learning-video replacement articles",
+        "subject": "learning-video",
+        "article_style": "coherent, self-contained learning article",
+        "perspective": (
+            "Explain concepts clearly from motivating question to concrete examples, underlying principles, "
+            "trade-offs, and practical boundaries, retaining key original terms when helpful."
+        ),
+    },
+}
+
+
+def domain_profile(domain: str | None) -> dict[str, str]:
+    key = (domain or "cs").strip().lower()
+    if key not in DOMAIN_PROFILES:
+        raise ValueError(f"Unsupported domain: {domain!r}; expected one of {', '.join(DOMAIN_PROFILES)}")
+    return DOMAIN_PROFILES[key]
+
+
+def derive_video_slug(source: str) -> str:
+    """Derive a collision-resistant, filesystem-safe slug from a video URL or file path."""
+    if re.match(r"^https?://", source, re.I):
+        parsed = urllib.parse.urlparse(source)
+        query = urllib.parse.parse_qs(parsed.query)
+        candidate = (query.get("v") or [""])[0] or Path(parsed.path.rstrip("/")).stem or parsed.netloc
+        stem = INGEST.safe_component(candidate.lower(), limit=32)
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:8]
+        return f"video-{stem}-{digest}"
+    stem = INGEST.safe_component(Path(source).stem.lower(), limit=40)
+    digest = hashlib.sha256(str(Path(source)).encode("utf-8")).hexdigest()[:6]
+    return f"video-{stem}-{digest}"
+
+
+def normalize_lecture_id(lecture: str, study_mode: str = "course", video_source: str | None = None, lecture_explicit: bool = False) -> str:
+    if study_mode == "video":
+        if video_source and not lecture_explicit:
+            return derive_video_slug(video_source)
+        cleaned = INGEST.safe_component(lecture.strip().lower(), limit=64)
+        return cleaned or "video-01"
+    normalized = lecture.strip().lower()
+    if normalized.startswith("lec"):
+        return INGEST.safe_component(normalized, limit=64)
+    return f"lec{normalize_segment_label(normalized).split('.', 1)[0]}"
+
 
 def log(message: str) -> None:
     print(f"[course-pipeline] {message}", file=sys.stderr, flush=True)
@@ -283,8 +365,14 @@ def resolve_packages(args: argparse.Namespace, specs: list[SegmentSpec]) -> list
     return [(item, resolved[item.label], read_json(resolved[item.label] / "manifest.json")) for item in specs]
 
 
-def segment_prefix(lecture: str, label: str) -> str:
-    lecture_id = lecture.lower() if lecture.lower().startswith("lec") else f"lec{normalize_segment_label(lecture)}"
+def segment_prefix(lecture: str, label: str, study_mode: str = "course") -> str:
+    cleaned = lecture.strip().lower()
+    if study_mode != "video" and SEGMENT_LABEL_RE.fullmatch(
+        cleaned.removeprefix("lecture").removeprefix("lec").strip(" -_")
+    ):
+        lecture_id = cleaned if cleaned.startswith("lec") else f"lec{normalize_segment_label(cleaned)}"
+    else:
+        lecture_id = INGEST.safe_component(cleaned, limit=64) or "video"
     return subtitle_prefix(lecture_id, label)
 
 
@@ -298,18 +386,21 @@ def translate_packages(
     resolved: list[tuple[SegmentSpec, Path, dict[str, Any]]],
     combined_dir: Path,
 ) -> dict[str, list[dict[str, Any]]]:
-    plans: list[tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str]] = []
+    plans: list[tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str, bool]] = []
     model_key = "en-zh" if args.translation_provider == "argos" else args.translation_model
+    translation_mode = getattr(args, "translation_mode", "auto")
     glossary = TRANSLATE.load_glossary(getattr(args, "glossary", None))
     total_missing = 0
     for spec, package, manifest in resolved:
         transcript = read_json(package / "transcript.json")
         cues = TRANSLATE.merge_segments(transcript["segments"], args.target_seconds, args.max_seconds)
-        prefix = segment_prefix(args.lecture, spec.label)
+        prefix = segment_prefix(args.lecture, spec.label, getattr(args, "study_mode", "course"))
         subtitles = package / "subtitles"
         cache_path = subtitles / f"{prefix}-translation-cache.json"
-        total_missing += translation_missing_count(cues, cache_path, args.translation_provider, model_key)
-        plans.append((spec, package, manifest, cues, cache_path, prefix))
+        skip = TRANSLATE.should_skip_translation(translation_mode, cues)
+        if not skip:
+            total_missing += translation_missing_count(cues, cache_path, args.translation_provider, model_key)
+        plans.append((spec, package, manifest, cues, cache_path, prefix, skip))
     translator = None
     api_key = None
     translation_base_url = args.translation_base_url or args.base_url
@@ -330,11 +421,14 @@ def translate_packages(
     combined_subtitles.mkdir(parents=True, exist_ok=True)
 
     def translate_plan(
-        plan: tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str]
-    ) -> tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], str, int]:
-        spec, package, manifest, cues, cache_path, prefix = plan
+        plan: tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], Path, str, bool]
+    ) -> tuple[SegmentSpec, Path, dict[str, Any], list[dict[str, Any]], str, int, bool]:
+        spec, package, manifest, cues, cache_path, prefix, skip = plan
         package_subtitles = package / "subtitles"
         package_subtitles.mkdir(parents=True, exist_ok=True)
+        if skip:
+            TRANSLATE.passthrough_cues(cues)
+            return spec, package, manifest, cues, prefix, 0, True
         cues, translated_count = TRANSLATE.translate_cues(
             cues,
             cache_path,
@@ -346,15 +440,15 @@ def translate_packages(
             glossary,
             proxy=getattr(args, "proxy", None),
         )
-        return spec, package, manifest, cues, prefix, translated_count
+        return spec, package, manifest, cues, prefix, translated_count, False
 
-    if args.translation_provider == "openai-compatible" and len(plans) > 1:
+    if args.translation_provider == "openai-compatible" and sum(not p[6] for p in plans) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(plans))) as pool:
             translated_plans = list(pool.map(translate_plan, plans))
     else:
         translated_plans = [translate_plan(plan) for plan in plans]
 
-    for spec, package, manifest, cues, prefix, translated_count in translated_plans:
+    for spec, package, manifest, cues, prefix, translated_count, skipped in translated_plans:
         package_subtitles = package / "subtitles"
         TRANSLATE.write_srt(package_subtitles / f"{prefix}-en.srt", cues, "en")
         TRANSLATE.write_srt(package_subtitles / f"{prefix}-zh.srt", cues, "zh")
@@ -362,7 +456,7 @@ def translate_packages(
         TRANSLATE.write_markdown(
             package_subtitles / f"{prefix}-bilingual.md",
             cues,
-            f"{args.course} {spec.label} bilingual transcript",
+            f"{args.course} {spec.label} {'transcript' if skipped else 'bilingual transcript'}",
             manifest.get("video", {}).get("url"),
         )
         (package_subtitles / f"{prefix}-bilingual.json").write_text(
@@ -371,7 +465,8 @@ def translate_packages(
         )
         for suffix in ("en.srt", "zh.srt", "bilingual.srt", "bilingual.md", "bilingual.json"):
             copy_file(package_subtitles / f"{prefix}-{suffix}", combined_subtitles / f"{prefix}-{suffix}")
-        log(f"{spec.label}: {len(cues)} bilingual cues, {translated_count} newly translated")
+        status = "translation skipped (source language kept)" if skipped else f"{translated_count} newly translated"
+        log(f"{spec.label}: {len(cues)} cues, {status}")
         by_segment[spec.label] = cues
     return by_segment
 
@@ -753,7 +848,8 @@ def complete_json(
     raise RuntimeError(f"Provider did not return a valid JSON object after 2 attempts: {last_error}")
 
 
-def chunk_prompt(chunk: dict[str, Any]) -> str:
+def chunk_prompt(chunk: dict[str, Any], domain: str = "cs") -> str:
+    dom = domain_profile(domain)
     schema = {
         "coverage": [{"segment": "02.1", "start_seconds": 0, "end_seconds": 60}],
         "teaching_sequences": [
@@ -785,9 +881,9 @@ def chunk_prompt(chunk: dict[str, Any]) -> str:
     }
     transcript = "\n".join(event_text(item) for item in chunk["events"])
     return (
-        "Extract the instructor's teaching logic from this consecutive computer-course transcript chunk. "
+        f"Extract the instructor's teaching logic from this consecutive {dom['subject']} transcript chunk. "
         "Analyze the primary range; surrounding events are context and may overlap another chunk. Preserve examples, "
-        "reasoning, limitations, and transitions rather than producing a topic list. Direct course claims require exact "
+        "reasoning, limitations, and transitions rather than producing a topic list. Direct claims require exact "
         "segment-local timestamps. Mark uncertainty instead of inventing intent. Return only one JSON object matching "
         f"this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
         f"Primary event indexes: {chunk['primary_start_index']}..{chunk['primary_end_index'] - 1}\n\n{transcript}"
@@ -802,12 +898,15 @@ def analyze_chunks(
 ) -> list[dict[str, Any]]:
     analysis_dir = combined_dir / "analysis" / "chunks"
     analysis_dir.mkdir(parents=True, exist_ok=True)
+    domain = getattr(args, "domain", "cs")
+    dom = domain_profile(domain)
 
     def analyze_one(chunk: dict[str, Any]) -> dict[str, Any]:
-        prompt = chunk_prompt(chunk)
+        prompt = chunk_prompt(chunk, domain=domain)
         signature = sha256_json(
             {
                 "version": CHUNK_PROMPT_VERSION,
+                "domain": domain,
                 "model": args.analysis_model,
                 "base_url": args.base_url,
                 "prompt": prompt,
@@ -820,7 +919,7 @@ def analyze_chunks(
             args.base_url,
             api_key,
             args.analysis_model,
-            "You are a rigorous computer-science course analyst. Output valid JSON only.",
+            f"You are {dom['chunk_role']}. Output valid JSON only.",
             prompt,
             args.analysis_timeout,
             max_tokens=getattr(args, "analysis_max_tokens", None),
@@ -877,10 +976,14 @@ def synthesis_prompt(
         if fast_mode
         else "COMPLETE ORIGINAL TRANSCRIPT (authoritative evidence; read it in full):\n" + full_transcript
     )
+    dom = domain_profile(getattr(args, "domain", "cs"))
+    study_mode = getattr(args, "study_mode", "course")
+    concept_range = "1-15" if study_mode == "video" else "5-20"
     return (
         f"Synthesize the structured study metadata for {args.course} {args.lecture} (the long narrative Markdown "
         "article will be generated in a separate step, so do NOT include article_markdown in this JSON). "
-        "Cover every video segment, preserve causal links between concepts, retain important English terms, and use "
+        f"Extract {concept_range} core concepts proportional to the video's density. {dom['perspective']} "
+        "Cover every video segment, preserve causal links between concepts, and use "
         "exact segment-local evidence timestamps such as [02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). "
         f"Return only one JSON object matching this shape:\n{json.dumps(schema, ensure_ascii=False)}\n\n"
         f"SOURCE MANIFEST:\n{json.dumps(manifest, ensure_ascii=False)}\n\n"
@@ -896,6 +999,7 @@ def article_prompt(
     manifest: dict[str, Any],
     metadata: dict[str, Any],
 ) -> str:
+    dom = domain_profile(getattr(args, "domain", "cs"))
     extracted = [item["result"] for item in chunk_results]
     fast_mode = bool(getattr(args, "fast_analysis", False))
     source_evidence = (
@@ -918,11 +1022,10 @@ def article_prompt(
     return (
         f"Write the primary lecture-replacement article for {args.course} {args.lecture} in plain Simplified Chinese "
         "Markdown (output Markdown directly, NOT JSON and NOT wrapped in a code fence). The learner wants to recover "
-        "about 90% of durable technical knowledge by reading. Write a coherent engineering article, not a transcript "
+        f"about 90% of durable knowledge by reading. Write a {dom['article_style']}, not a transcript "
         "dump, outline, glossary, or timestamp tour. Reconstruct each teaching sequence as motivation -> first example "
-        "-> generalization -> harder case/limit -> conclusion -> transition. Explain mechanisms from a computer-systems "
-        "perspective, use appropriate abstraction and small examples, and retain important English terms. Every "
-        "statement attributed to the course needs a segment-local timestamp link such as "
+        f"-> generalization -> harder case/limit -> conclusion -> transition. {dom['perspective']} Every "
+        "statement attributed to the video needs a segment-local timestamp link such as "
         "[02.1 00:02:31](https://www.youtube.com/watch?v=ID&t=151s). Mark model-created clarification as '补充解释' "
         "and uncertain connection as '辅助推断'. Cover every video segment.\n\n"
         f"APPROVED METADATA & CONCEPT LIST:\n{json.dumps(outline, ensure_ascii=False)}\n\n"
@@ -932,9 +1035,20 @@ def article_prompt(
     )
 
 
-def validate_synthesis(result: dict[str, Any], segment_labels: list[str], transcript_chars: int) -> None:
+def validate_synthesis(
+    result: dict[str, Any],
+    segment_labels: list[str],
+    transcript_chars: int,
+    study_mode: str = "course",
+) -> None:
     article = result.get("article_markdown")
-    if not isinstance(article, str) or len(article.strip()) < max(2500, min(12000, transcript_chars // 10)):
+    if study_mode == "video":
+        min_chars = min(500, max(120, transcript_chars // 4)) if transcript_chars < 2000 else min(8000, max(500, transcript_chars // 8))
+        min_concepts, max_concepts = 1, 15
+    else:
+        min_chars = max(2500, min(12000, transcript_chars // 10))
+        min_concepts, max_concepts = 5, 20
+    if not isinstance(article, str) or len(article.strip()) < min_chars:
         raise RuntimeError("Synthesis article is too short for the source transcript")
     missing = [
         label
@@ -946,8 +1060,8 @@ def validate_synthesis(result: dict[str, Any], segment_labels: list[str], transc
             "Synthesis article has no segment-local timestamp citation from: " + ", ".join(missing)
         )
     concepts = result.get("concepts")
-    if not isinstance(concepts, list) or not 5 <= len(concepts) <= 20:
-        raise RuntimeError("Synthesis must contain 5-20 core concepts")
+    if not isinstance(concepts, list) or not min_concepts <= len(concepts) <= max_concepts:
+        raise RuntimeError(f"Synthesis must contain {min_concepts}-{max_concepts} core concepts")
     required_lists = (
         "thirty_second_review",
         "learning_objectives",
@@ -1133,11 +1247,16 @@ def analyze_course(
     if not api_key:
         raise RuntimeError(f"Environment variable {args.api_key_env} is empty")
     chunk_results = analyze_chunks(args, combined_dir, chunks, api_key)
+    study_mode = getattr(args, "study_mode", "course")
+    domain = getattr(args, "domain", "cs")
+    dom = domain_profile(domain)
     full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
     prompt = synthesis_prompt(args, full_transcript, chunk_results, manifest)
     signature = sha256_json(
         {
             "version": SYNTHESIS_PROMPT_VERSION,
+            "study_mode": study_mode,
+            "domain": domain,
             "model": args.analysis_model,
             "base_url": args.base_url,
             "prompt": prompt,
@@ -1159,7 +1278,7 @@ def analyze_course(
                 args.base_url,
                 api_key,
                 args.analysis_model,
-                "You synthesize rigorous Chinese computer-science course study metadata. Output valid JSON only.",
+                f"You synthesize {dom['meta_role']}. Output valid JSON only.",
                 prompt,
                 args.analysis_timeout,
                 max_tokens=max_tokens,
@@ -1181,7 +1300,7 @@ def analyze_course(
                 args.base_url,
                 api_key,
                 args.analysis_model,
-                "You write rigorous Chinese computer-science lecture-replacement articles in plain Markdown.",
+                f"You write {dom['article_role']} in plain Markdown.",
                 narrative_prompt,
                 args.analysis_timeout,
                 max_tokens=max_tokens,
@@ -1189,11 +1308,18 @@ def analyze_course(
             )
             result = {**result, "article_markdown": strip_markdown_fence(article_raw)}
         usage = {"metadata": meta_usage, "article": article_usage} if article_usage else meta_usage
-        cached = {"schema_version": 1, "signature": signature, "usage": usage, "result": result}
+        cached = {
+            "schema_version": 1,
+            "signature": signature,
+            "study_mode": study_mode,
+            "domain": domain,
+            "usage": usage,
+            "result": result,
+        }
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
     result = normalize_synthesis(result, manifest)
-    validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript))
+    validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript), study_mode=study_mode)
     return result, publish_analysis(args, combined_dir, result)
 
 
@@ -1212,12 +1338,20 @@ def render_cached_analysis(
     candidates = sorted(analysis_dir.glob("synthesis-*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
     if not candidates:
         raise RuntimeError("No cached synthesis found; run one normal analysis first")
+    study_mode = getattr(args, "study_mode", "course")
+    domain = getattr(args, "domain", "cs")
     full_transcript = (combined_dir / "analysis-input.md").read_text(encoding="utf-8")
     for path in candidates:
         try:
             payload = read_json(path)
+            if payload.get("domain", "cs") != domain:
+                continue
+            if payload.get("study_mode", "course") != study_mode:
+                continue
             result = normalize_synthesis(payload["result"], manifest)
-            validate_synthesis(result, [item["segment"] for item in manifest["videos"]], len(full_transcript))
+            validate_synthesis(
+                result, [item["segment"] for item in manifest["videos"]], len(full_transcript), study_mode=study_mode
+            )
             return result, publish_analysis(args, combined_dir, result)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
             continue
@@ -1230,7 +1364,10 @@ def pipeline_signature(args: argparse.Namespace, specs: list[SegmentSpec]) -> st
             "pipeline_version": PIPELINE_VERSION,
             "course": args.course,
             "lecture": args.lecture,
+            "study_mode": getattr(args, "study_mode", "course"),
+            "domain": getattr(args, "domain", "cs"),
             "segments": [dataclasses.asdict(item) | {"package": str(item.package) if item.package else None} for item in specs],
+            "translation_mode": getattr(args, "translation_mode", "auto"),
             "translation_provider": args.translation_provider,
             "translation_model": args.translation_model,
             "translation_base_url": args.translation_base_url or args.base_url,
@@ -1245,6 +1382,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--segment", action="append", default=[], metavar="LABEL=URL")
     parser.add_argument("--segment-package", action="append", default=[], metavar="LABEL=PATH")
+    parser.add_argument("--video", metavar="URL_OR_FILE", help="Single learning video shortcut (implies --study-mode video)")
     parser.add_argument("--playlist", help="Playlist URL; matching numbered lecture snippets are discovered")
     parser.add_argument(
         "--playlist-pattern",
@@ -1252,6 +1390,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--profile", help="Course profile folder name under course-profiles/ (loads defaults)")
     parser.add_argument("--profiles-dir", type=Path, help="Optional explicit path to course-profiles/")
+    parser.add_argument("--study-mode", choices=STUDY_MODES, default="course", help="course (full lecture) or video (single learning video)")
+    parser.add_argument("--domain", choices=tuple(DOMAIN_PROFILES), default="cs", help="Explanation perspective: cs, stem, humanities, or general")
     parser.add_argument("--course", default="course")
     parser.add_argument("--tag-prefix", help="Obsidian tag namespace (defaults to profile tag_prefix or --course slug)")
     parser.add_argument("--lecture", default="lec01")
@@ -1272,6 +1412,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument(
+        "--translation-mode",
+        choices=TRANSLATION_MODES,
+        default="auto",
+        help="auto skips translation for Chinese captions; translate forces translation; none keeps source text",
+    )
     parser.add_argument("--translation-provider", choices=("argos", "openai-compatible"), default="argos")
     parser.add_argument("--translation-model", default="gpt-5-mini")
     parser.add_argument("--translation-base-url", help="Optional translation-only OpenAI-compatible base URL")
@@ -1333,7 +1479,19 @@ def apply_profile_defaults(args: argparse.Namespace, raw_argv: list[str]) -> dic
         args.output_root = Path(profile["workspace"])
     if not _flag_was_passed(raw_argv, "--vault") and not getattr(args, "no_vault", False) and profile.get("vault"):
         args.vault = Path(profile["vault"])
+    if not _flag_was_passed(raw_argv, "--study-mode") and profile.get("study_mode"):
+        if profile["study_mode"] not in STUDY_MODES:
+            raise ValueError(f"Invalid study_mode in profile: {profile['study_mode']!r}")
+        args.study_mode = profile["study_mode"]
+    if not _flag_was_passed(raw_argv, "--domain") and profile.get("domain"):
+        if profile["domain"] not in DOMAIN_PROFILES:
+            raise ValueError(f"Invalid domain in profile: {profile['domain']!r}")
+        args.domain = profile["domain"]
     translation = profile.get("translation") or {}
+    if not _flag_was_passed(raw_argv, "--translation-mode") and translation.get("mode"):
+        if translation["mode"] not in TRANSLATION_MODES:
+            raise ValueError(f"Invalid translation.mode in profile: {translation['mode']!r}")
+        args.translation_mode = translation["mode"]
     if not _flag_was_passed(raw_argv, "--translation-provider") and translation.get("provider") in (
         "argos",
         "openai-compatible",
@@ -1350,12 +1508,19 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    apply_profile_defaults(args, raw_argv)
-    args.output_root = args.output_root.expanduser().resolve()
     try:
+        apply_profile_defaults(args, raw_argv)
         TRANSLATE.load_glossary(args.glossary)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.video:
+        if args.segment or args.segment_package or args.playlist:
+            parser.error("--video cannot be combined with --segment, --segment-package, or --playlist")
+        if _flag_was_passed(raw_argv, "--study-mode") and args.study_mode != "video":
+            parser.error("--video requires --study-mode video (omit --study-mode or pass --study-mode video)")
+        args.study_mode = "video"
+        args.segment = [f"01={args.video}"]
+    args.output_root = args.output_root.expanduser().resolve()
     state: PipelineState | None = None
     try:
         specs = parse_segment_specs(args.segment)
@@ -1380,10 +1545,13 @@ def main(argv: list[str] | None = None) -> int:
                     specs.append(SegmentSpec(label=label, source=source, package=package))
             specs.sort(key=lambda item: tuple(int(part) for part in item.label.split(".")))
         if not specs:
-            parser.error("provide at least one --segment, --segment-package, or --playlist")
-        args.lecture = args.lecture.lower()
-        if not args.lecture.startswith("lec"):
-            args.lecture = f"lec{normalize_segment_label(args.lecture).split('.', 1)[0]}"
+            parser.error("provide --video or at least one --segment, --segment-package, or --playlist")
+        args.lecture = normalize_lecture_id(
+            args.lecture,
+            study_mode=args.study_mode,
+            video_source=args.video or (specs[0].source if args.study_mode == "video" and specs else None),
+            lecture_explicit=_flag_was_passed(raw_argv, "--lecture"),
+        )
         combined_dir = (
             args.combined_dir.expanduser().resolve()
             if args.combined_dir

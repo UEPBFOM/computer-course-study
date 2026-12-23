@@ -36,6 +36,14 @@ Start a new course by copying [profiles/_new-course](profiles/_new-course). Prof
 
 Subtitle terminology is also per course: set `translation.glossary` to a bundled glossary from [profiles/_glossaries](profiles/_glossaries) (for example `computer-architecture`, written for CS61C) or to your own JSON file, and pass it to the pipeline with `--glossary`. No glossary is applied by default.
 
+### General learning videos
+
+The pipeline defaults to full computer-science lectures (`--study-mode course --domain cs --translation-mode auto`), and exposes three orthogonal options for any other learning video:
+
+- `--translation-mode auto|translate|none`: `auto` detects Chinese captions (excluding Japanese/Korean text that shares Kanji) and skips translation without touching the translation cache.
+- `--study-mode course|video`: `video` (or `--video <url-or-file>`) relaxes concept/length minimums for standalone talks or tutorials and derives a collision-safe slug instead of forcing `lecNN`.
+- `--domain cs|stem|humanities|general`: adapts the teaching perspective in prompts without altering the evidence-first workflow.
+
 ```bash
 cd <workspace>
 python <skill>/scripts/study_course.py --profile <course> --lecture lec15 --segment 15.1=<url> --prepare-only

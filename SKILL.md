@@ -55,7 +55,7 @@ Do not ask the user to install `yt-dlp` manually when the local setup script can
 
 ## Analyze for learning value
 
-Default to Chinese notes for a computer-science undergraduate beginner. Preserve important original-language terms and short quotations.
+Default to Chinese notes for a computer-science undergraduate beginner (`--study-mode course --domain cs --translation-mode auto`). For non-CS subjects or standalone learning videos, switch `--domain` (`stem`, `humanities`, `general`), `--study-mode video` (or `--video <url-or-file>`), and `--translation-mode` (`auto` skips translation for Chinese captions, `none` keeps source captions) rather than forcing CS-specific framing or 5–20 concepts. Preserve important original-language terms and short quotations.
 
 For long transcripts, process consecutive chunks of roughly 20,000-25,000 characters with 1,500-2,000 characters of overlap. Track the first and last timestamps covered by every chunk, then synthesize across the complete timeline. Do not summarize only the beginning.
 
