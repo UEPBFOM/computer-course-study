@@ -3,11 +3,24 @@
 [![CI](https://github.com/UEPBFOM/computer-course-study/actions/workflows/ci.yml/badge.svg)](https://github.com/UEPBFOM/computer-course-study/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A Codex skill that turns computer-science lecture videos into evidence-linked Chinese study packages: a coherent "lecture-replacement" article, outline notes, active-recall questions, original/Chinese/bilingual subtitles, sampled key frames, and an Obsidian vault where concepts accumulate across lectures.
+**English** | [简体中文](README.zh-CN.md)
+
+A Codex skill and deterministic Python toolkit that turns computer-science lectures (and general learning videos) into evidence-linked Chinese study packages: a coherent "lecture-replacement" article, outline notes, active-recall questions, original/Chinese/bilingual subtitles, sampled key frames, and an Obsidian vault where concepts accumulate across lectures.
 
 The agent-facing instructions are in [SKILL.md](SKILL.md); detailed contracts live in [references/](references/).
 
 ## Pipeline
+
+```mermaid
+flowchart LR
+    A["Video URL / Local Media"] --> B["ingest_video<br/>Captions or faster-whisper + ffmpeg frames"]
+    B --> C["translate_transcript<br/>8-12s cues + Argos / API<br/>(auto skips Chinese)"]
+    C --> D["study_course<br/>Chunks + cache + 2-step synthesis<br/>(metadata JSON + plain Markdown)"]
+    D --> E["build_obsidian_vault<br/>Managed blocks + link validation"]
+    P["course-profiles/<course><br/>4-layer config + glossary + JSON specs"] -.-> D
+    P -.-> F["publish_course / inspect_context<br/>Session publishing & frame inspection"]
+    F --> E
+```
 
 | Stage | Script |
 |---|---|
