@@ -4,7 +4,7 @@
 
 > 从已完成的 CS61C 第 11 讲（5 段，约 52 分 36 秒）中节选并重排。这里把长文、双语字幕、复习题和概念页放在一起，方便在 GitHub 上直接试读。
 
-**[▶ 从 YouTube 链接到 Obsidian 知识图谱 · 1 分 19 秒](walkthrough.mp4)**
+https://github.com/user-attachments/assets/96610076-f081-40c8-93e8-dc625f6bce16
 
 全英文画面，纯音乐伴奏。前半段重演对话与工具调用，后半段展示 Obsidian 中的英文示例笔记，用动画串起第 7 讲和第 11 讲的概念。
 

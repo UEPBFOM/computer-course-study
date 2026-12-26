@@ -7,19 +7,13 @@
 
 一个面向 **Codex / 通用 Coding Agent** 的学习型 Skill 与确定性工具链：把计算机公开课（如 UC Berkeley CS61C）或各类学习视频，转化为**带时间戳证据与视频原帧的中文“代听课长文”**、学习提纲、主动回忆题、双语字幕，以及跨讲次累积概念的 **Obsidian 知识库**。
 
+## 演示 · 从 YouTube 到 Obsidian
+
+https://github.com/user-attachments/assets/96610076-f081-40c8-93e8-dc625f6bce16
+
+[试读 CS61C 图文笔记](docs/demo/README.md) · [原版 MP4](docs/demo/walkthrough.mp4)
+
 > Agent 执行规范见 [SKILL.md](SKILL.md)，详细输出与校验契约见 [references/](references/)。
-
-## 试读 CS61C · 基址寄存器是 x4 还是 x2？
-
-**[▶ 从 YouTube 链接到 Obsidian 知识图谱 · 1 分 19 秒](docs/demo/walkthrough.mp4)**
-
-全英文画面，纯音乐伴奏。前半段重演对话与工具调用，后半段展示 Obsidian 中的英文示例笔记，用动画串起第 7 讲和第 11 讲的概念。
-
-英文字幕在 03:06 提到 x4。你能在这张课件里找到两处证据，判断实际用的是哪个寄存器吗？
-
-[![UC Berkeley CS61C · Garcia & Nikolić · CC BY-NC-SA · S-Format Example](docs/demo/cs61c-sw.jpg)](docs/demo/README.md)
-
-**[打开演示，核对双语字幕、读指令推导，再做一道自测题 →](docs/demo/README.md)** · [CS61C 11.5 · 03:31](https://www.youtube.com/watch?v=JmxA8jF-LME&t=211s)
 
 ## 为什么不是“普通 AI 视频摘要”
 
