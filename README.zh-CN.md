@@ -9,6 +9,18 @@
 
 > Agent 执行规范见 [SKILL.md](SKILL.md)，详细输出与校验契约见 [references/](references/)。
 
+## 试读 CS61C · 基址寄存器是 x4 还是 x2？
+
+**[▶ 从 YouTube 链接到 Obsidian 知识图谱 · 1 分 19 秒](docs/demo/walkthrough.mp4)**
+
+全英文画面，纯音乐伴奏。前半段重演对话与工具调用，后半段展示 Obsidian 中的英文示例笔记，用动画串起第 7 讲和第 11 讲的概念。
+
+英文字幕在 03:06 提到 x4。你能在这张课件里找到两处证据，判断实际用的是哪个寄存器吗？
+
+[![UC Berkeley CS61C · Garcia & Nikolić · CC BY-NC-SA · S-Format Example](docs/demo/cs61c-sw.jpg)](docs/demo/README.md)
+
+**[打开演示，核对双语字幕、读指令推导，再做一道自测题 →](docs/demo/README.md)** · [CS61C 11.5 · 03:31](https://www.youtube.com/watch?v=JmxA8jF-LME&t=211s)
+
 ## 为什么不是“普通 AI 视频摘要”
 
 | 对比项 | 常见 AI 视频总结 | computer-course-study |
@@ -18,12 +30,6 @@
 | 视觉证据 | 要么纯文字，要么宣称“看完了视频” | 按场景变化抽样原帧，**画面直接可见内容**与**字幕推断**严格分开 |
 | 多片段长课 | 拼接失真或按片段割裂总结 | 保留各片段独立本地时间轴，在长文中跨片段重建单一完整论证 |
 | 知识沉淀 | 看完即丢，笔记越攒越散 | **每门课一个稳定概念节点**，用管理块增量更新，保护 Obsidian 中的手写批注 |
-
-<!-- 准备好真实截图后，将图片放入 docs/screenshots/ 并取消下方注释即可展示：
-## 产出预览
-- **Obsidian 跨讲概念图谱**：![Obsidian Graph](docs/screenshots/obsidian-graph.png)
-- **代听课长文（原帧 + 折叠双语字幕）**：![Lecture Article](docs/screenshots/lecture-article.png)
--->
 
 ## 流水线架构
 

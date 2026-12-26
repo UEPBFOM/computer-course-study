@@ -9,6 +9,18 @@ A Codex skill and deterministic Python toolkit that turns computer-science lectu
 
 The agent-facing instructions are in [SKILL.md](SKILL.md); detailed contracts live in [references/](references/).
 
+## CS61C demo · Is the base register x4 or x2?
+
+**[▶ Watch the demo · From a YouTube link to an Obsidian graph · 1:19](docs/demo/walkthrough.mp4)**
+
+The video recreates the chat and tool calls, then follows an English sample note in Obsidian. The animated graph traces links between Lectures 7 and 11. Music only.
+
+The captions say x4 at 03:06. Can you spot two clues in the slide that identify the register actually used?
+
+[![UC Berkeley CS61C · Garcia & Nikolić · CC BY-NC-SA · S-Format Example](docs/demo/cs61c-sw.jpg)](docs/demo/README.md)
+
+**[Explore the Chinese walkthrough, bilingual captions, and self-test →](docs/demo/README.md)** · [CS61C 11.5 · 03:31](https://www.youtube.com/watch?v=JmxA8jF-LME&t=211s)
+
 ## Pipeline
 
 ```mermaid
